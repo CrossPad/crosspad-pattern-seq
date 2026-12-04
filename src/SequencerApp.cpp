@@ -1750,6 +1750,150 @@ lv_obj_t* make_button(lv_obj_t* parent, int32_t w, int32_t h, const char* text,
     return b;
 }
 
+/* ── note repeat ───────────────────────────────────────────────────────
+ * A pad held plays again on every line of the rate picked (the sequencer
+ * does it, on its clock: PatternSequencer::NoteRepeat). Eight big cells under
+ * the pattern -- OFF and the seven rates -- a finger's width each; the
+ * encoder turns through them from the moment the panel opens. The REP key
+ * shows and hides it: shown is on at the rate picked, hidden is off and the
+ * pattern gets its full height back. Off when the screen is left; the rate and
+ * whether the panel was open are kept for the next visit. */
+constexpr int kRepeatCells = 8;
+const char* const kRepeatName[kRepeatCells] = {"OFF", "1/4", "1/8", "1/8", "1/16", "1/16", "1/32", "1/32"};
+const char* const kRepeatSub[kRepeatCells]  = {"REP", "", "", "TRIP", "", "TRIP", "", "TRIP"};
+lv_obj_t* s_repeatBar = nullptr;
+lv_obj_t* s_repeatCell[kRepeatCells] = {};
+lv_obj_t* s_repeatKey = nullptr;
+crosspad::NoteRepeat s_repeat = crosspad::NoteRepeat::Sixteenth;
+bool s_repeatShown = false;
+constexpr int32_t kGridH = 128, kGridHRepeat = 86;
+
+/// What the sequencer repeats at: the rate picked while the panel is open.
+crosspad::NoteRepeat repeat_live() { return s_repeatShown ? s_repeat : crosspad::NoteRepeat::Off; }
+
+void repeat_paint()
+{
+    for (int i = 0; i < kRepeatCells; ++i) {
+        lv_obj_t* c = s_repeatCell[i];
+        if (!c) continue;
+        const bool on = i == (int)s_repeat;
+        lv_obj_set_state(c, LV_STATE_CHECKED, on);
+        const lv_color_t ink = on ? kInk : (i == 0 ? kDim : kText);
+        lv_obj_set_style_bg_color(c, on ? (i == 0 ? lv_color_hex(0x3A4048) : kAccent) : kPanel, 0);
+        for (uint32_t k = 0; k < lv_obj_get_child_count(c); ++k)
+            lv_obj_set_style_text_color(lv_obj_get_child(c, (int32_t)k), i == 0 && on ? kText : ink, 0);
+    }
+}
+
+void repeat_set(int i)
+{
+    if (i < 0) i = 0;
+    if (i >= kRepeatCells) i = kRepeatCells - 1;
+    s_repeat = (crosspad::NoteRepeat)i;
+    if (auto* sq = seq()) sq->setNoteRepeat(repeat_live());
+    repeat_paint();
+}
+
+/// Shows or hides the panel; the REP key lights while it repeats.
+void repeat_show(bool shown)
+{
+    s_repeatShown = shown;
+    if (auto* sq = seq()) sq->setNoteRepeat(repeat_live());
+    if (s_repeatKey) {
+        lv_obj_set_state(s_repeatKey, LV_STATE_CHECKED, shown);
+        lv_obj_set_style_bg_color(s_repeatKey, kAccent, LV_STATE_CHECKED);
+        lv_obj_set_style_text_color(lv_obj_get_child(s_repeatKey, 0), shown ? kInk : kText, 0);
+    }
+    if (s_grid) lv_obj_set_height(s_grid, shown ? kGridHRepeat : kGridH);
+    if (!s_repeatBar) return;
+    if (shown) lv_obj_remove_flag(s_repeatBar, LV_OBJ_FLAG_HIDDEN);
+    else       lv_obj_add_flag(s_repeatBar, LV_OBJ_FLAG_HIDDEN);
+#ifdef SEQ_USE_ENCODER
+    if (!s_encGroup) return;
+    if (shown) {
+        /* Opened: the encoder turns the rate at once. */
+        lv_group_focus_obj(s_repeatBar);
+        lv_group_set_editing(s_encGroup, true);
+    } else if (lv_group_get_focused(s_encGroup) == s_repeatBar) {
+        lv_group_set_editing(s_encGroup, false);
+        if (s_repeatKey) lv_group_focus_obj(s_repeatKey);
+    }
+#endif
+}
+
+void repeat_key_cb(lv_event_t*) { repeat_show(!s_repeatShown); }
+
+/// A cell tapped: its rate -- or, tapped again while lit, off.
+void repeat_cell_cb(lv_event_t* e)
+{
+    const int i = (int)(intptr_t)lv_event_get_user_data(e);
+    repeat_set(i == (int)s_repeat ? 0 : i);
+}
+
+/// The encoder on the bar: a turn is the next rate or the one before, a click
+/// leaves the bar for the other keys (and back into it).
+void repeat_bar_cb(lv_event_t* e)
+{
+    const lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_KEY) {
+        const uint32_t k = lv_event_get_key(e);
+        if (k == LV_KEY_RIGHT || k == LV_KEY_UP) repeat_set((int)s_repeat + 1);
+        else if (k == LV_KEY_LEFT || k == LV_KEY_DOWN) repeat_set((int)s_repeat - 1);
+        return;
+    }
+#ifdef SEQ_USE_ENCODER
+    if (code == LV_EVENT_CLICKED && s_encGroup && lv_group_get_editing(s_encGroup))
+        lv_group_set_editing(s_encGroup, false);
+#endif
+}
+
+lv_obj_t* make_repeat_bar(lv_obj_t* parent, int32_t w, int32_t h)
+{
+    s_repeatBar = lv_CreateEditableButton(parent);
+    lv_obj_set_size(s_repeatBar, w, h);
+    lv_obj_set_style_pad_all(s_repeatBar, 0, 0);
+    lv_obj_set_style_radius(s_repeatBar, 6, 0);
+    lv_obj_set_style_shadow_width(s_repeatBar, 0, 0);
+    lv_obj_set_style_bg_color(s_repeatBar, kGridBg, 0);
+    lv_obj_set_style_outline_color(s_repeatBar, kHead, LV_STATE_FOCUS_KEY);
+    lv_obj_set_style_outline_width(s_repeatBar, 2, LV_STATE_FOCUS_KEY);
+    lv_obj_set_style_outline_color(s_repeatBar, kAccent, LV_STATE_EDITED);
+    lv_obj_set_style_outline_width(s_repeatBar, 2, LV_STATE_EDITED);
+    lv_obj_remove_flag(s_repeatBar, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(s_repeatBar, repeat_bar_cb, LV_EVENT_KEY, nullptr);
+    lv_obj_add_event_cb(s_repeatBar, repeat_bar_cb, LV_EVENT_CLICKED, nullptr);
+    constexpr int32_t kGap = 3;
+    const int32_t cw = (w - kGap * (kRepeatCells + 1)) / kRepeatCells;
+    for (int i = 0; i < kRepeatCells; ++i) {
+        lv_obj_t* c = lv_obj_create(s_repeatBar);
+        lv_obj_remove_style_all(c);
+        lv_obj_set_pos(c, kGap + i * (cw + kGap), kGap);
+        lv_obj_set_size(c, cw, h - kGap * 2);
+        lv_obj_set_style_radius(c, 5, 0);
+        lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(c, lv_color_hex(0x2C3239), LV_STATE_PRESSED);
+        lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(c, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(c, repeat_cell_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
+        lv_obj_t* l = lv_label_create(c);
+        lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
+        lv_label_set_text(l, kRepeatName[i]);
+        lv_obj_align(l, LV_ALIGN_CENTER, 0, kRepeatSub[i][0] ? -6 : 0);
+        if (kRepeatSub[i][0]) {
+            lv_obj_t* sub = lv_label_create(c);
+            lv_obj_set_style_text_font(sub, &lv_font_montserrat_10, 0);
+            lv_label_set_text(sub, kRepeatSub[i]);
+            lv_obj_align(sub, LV_ALIGN_BOTTOM_MID, 0, -2);
+        }
+        s_repeatCell[i] = c;
+    }
+#ifdef SEQ_USE_ENCODER
+    if (s_encGroup) lv_group_add_obj(s_encGroup, s_repeatBar);
+#endif
+    repeat_paint();
+    return s_repeatBar;
+}
+
 lv_obj_t* make_row(lv_obj_t* parent, int32_t h)
 {
     lv_obj_t* r = lv_obj_create(parent);
@@ -1986,13 +2130,17 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
     s_grid = lv_obj_create(s_root);
     lv_obj_remove_style_all(s_grid);
     place(s_grid, 6, SEQ_Y(72));
-    lv_obj_set_size(s_grid, 308, 128);
+    lv_obj_set_size(s_grid, 308, s_repeatShown ? kGridHRepeat : kGridH);
     lv_obj_set_style_bg_color(s_grid, kGridBg, 0);
     lv_obj_set_style_bg_opa(s_grid, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(s_grid, 4, 0);
     lv_obj_set_style_pad_all(s_grid, 3, 0);
     lv_obj_remove_flag(s_grid, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(s_grid, grid_draw_cb, LV_EVENT_DRAW_MAIN_END, nullptr);
+
+    /* Note repeat, under the pattern, as big as the space allows, while REP
+     * has it open. */
+    place(make_repeat_bar(s_root, 308, 41), 6, SEQ_Y(161));
 
     /* ── soft keys ──────────────────────────────────────────────────────
      * One row, the same whether this screen was opened on its own or as an
@@ -2005,25 +2153,28 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
      *
      * Chosen here, not switched later, because an app is built on every start
      * -- so what Arrange handed over is known by the time this runs. */
-    s_arrBtn = make_button(s_root, 44, 28, LV_SYMBOL_LEFT " ARR", arr_back_cb);
+    s_arrBtn = make_button(s_root, 40, 28, LV_SYMBOL_LEFT " ARR", arr_back_cb);
     place(s_arrBtn, 6, SEQ_Y(206));
-    s_editBtn = make_button(s_root, 48, 28, "EDIT " LV_SYMBOL_RIGHT, edit_src_cb);
-    place(s_editBtn, 52, SEQ_Y(206));
+    s_editBtn = make_button(s_root, 44, 28, "EDIT " LV_SYMBOL_RIGHT, edit_src_cb);
+    place(s_editBtn, 48, SEQ_Y(206));
     /* Lime: of the keys this is the one that leads somewhere new -- the sound
      * the notes play through. */
     lv_obj_set_style_bg_color(s_editBtn, kAccent, 0);
     lv_obj_set_style_text_color(lv_obj_get_child(s_editBtn, 0), kInk, 0);
-    place(make_button(s_root, 28, 28, "x2", double_cb), 102, SEQ_Y(206));
-    place(make_button(s_root, 28, 28, "/2", halve_cb), 132, SEQ_Y(206));
-    place(make_button(s_root, 54, 28, "BOUNCE", in_track() ? track_bounce_cb : bounce_cb), 162, SEQ_Y(206));
-    s_eraseBtn = make_button(s_root, 48, 28, "ERASE", nullptr);
-    place(s_eraseBtn, 218, SEQ_Y(206));
-    s_clearBtn = make_button(s_root, 46, 28, "CLEAR", clear_cb);
-    place(s_clearBtn, 268, SEQ_Y(206));
+    s_repeatKey = make_button(s_root, 32, 28, "REP", repeat_key_cb);
+    place(s_repeatKey, 94, SEQ_Y(206));
+    place(make_button(s_root, 26, 28, "x2", double_cb), 128, SEQ_Y(206));
+    place(make_button(s_root, 26, 28, "/2", halve_cb), 156, SEQ_Y(206));
+    place(make_button(s_root, 50, 28, "BOUNCE", in_track() ? track_bounce_cb : bounce_cb), 184, SEQ_Y(206));
+    s_eraseBtn = make_button(s_root, 40, 28, "ERASE", nullptr);
+    place(s_eraseBtn, 236, SEQ_Y(206));
+    s_clearBtn = make_button(s_root, 36, 28, "CLEAR", clear_cb);
+    place(s_clearBtn, 278, SEQ_Y(206));
     lv_obj_add_event_cb(s_eraseBtn, erase_cb, LV_EVENT_PRESSED, nullptr);
     lv_obj_add_event_cb(s_eraseBtn, erase_cb, LV_EVENT_RELEASED, nullptr);
     lv_obj_add_event_cb(s_eraseBtn, erase_cb, LV_EVENT_PRESS_LOST, nullptr);
 #undef SEQ_Y
+    repeat_show(s_repeatShown);
 
 
     /* A track that plays through Pitch Play plays its instrument, not the
@@ -2044,9 +2195,11 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
     s_headX = -1;
 
 #ifdef SEQ_USE_ENCODER
-    /* The scene name: the first thing a player reaches for is which groove,
-     * and PLAY is on the transport bar now. */
-    if (s_encGroup && s_sceneBtn) lv_group_focus_obj(s_sceneBtn);
+    /* An open note repeat panel has the encoder (repeat_show() put it there);
+     * otherwise the scene is first. */
+    if (s_encGroup && s_sceneBtn && !s_repeatShown) {
+        lv_group_focus_obj(s_sceneBtn);
+    }
 #endif
 
     s_timer = lv_timer_create(tick_cb, kTickMs, nullptr);
@@ -2062,6 +2215,7 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
              * its own here; recording against the song is Arrange's REC. */
             open_track_block();
             crosspad::transportClaim(crosspad::sequencerTransport());
+            if (auto* sq = seq()) sq->setNoteRepeat(repeat_live());
             if (s_timer) lv_timer_resume(s_timer);
 #ifdef SEQ_USE_ENCODER
             if (indev_encoderTop && s_encGroup) lv_indev_set_group(indev_encoderTop, s_encGroup);
@@ -2069,8 +2223,12 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
         });
         app->setOnHide([](lv_obj_t*) {
             if (s_timer) lv_timer_pause(s_timer);
-            /* Erase must never outlive the button holding it. */
-            if (auto* sq = seq()) sq->setErasing(false);
+            /* Erase must never outlive the button holding it, nor note repeat
+             * the screen that shows it. */
+            if (auto* sq = seq()) {
+                sq->setErasing(false);
+                sq->setNoteRepeat(crosspad::NoteRepeat::Off);
+            }
             /* The block's last changes, whichever way the screen is left. */
             if (auto* se = songs()) se->closeSeqEdit();
 #ifdef SEQ_USE_ENCODER
@@ -2090,8 +2248,15 @@ void Sequencer_destroy(lv_obj_t* root)
     }
     /* A screen closed with erase still held must not leave every later hit
      * erasing instead of playing. The loop itself keeps running, and so does
-     * a bounce: it finishes on its own and lands in the song. */
-    if (auto* sq = seq()) sq->setErasing(false);
+     * a bounce: it finishes on its own and lands in the song. Note repeat
+     * goes with the screen. */
+    if (auto* sq = seq()) {
+        sq->setErasing(false);
+        sq->setNoteRepeat(crosspad::NoteRepeat::Off);
+    }
+    s_repeatBar = nullptr;
+    s_repeatKey = nullptr;
+    for (auto& c : s_repeatCell) c = nullptr;
 
     /* The pads go back to the kit's. The engine too -- unless a bounce is
      * still capturing them, which it does on its own after the screen is
