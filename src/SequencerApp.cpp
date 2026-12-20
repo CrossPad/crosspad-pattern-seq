@@ -1,24 +1,26 @@
 /**
  * @file SequencerApp.cpp
- * @brief Sequencer -- the loop recorder, on a screen of its own.
+ * @brief Sequencer -- the loop recorder, on a screen of its own (concept D).
  *
- * Everything that used to slide in from the Sampler's "Advanced" strip: tempo,
- * click, the scene's length and grid, x2 and /2, the scene picker, held ERASE
- * and the transport -- around a view of what is recorded. The pattern is drawn
- * as sixteen lanes, one per pad, across the sounding scene's length; every
- * note a tick in its pad's colour, brighter the harder it was hit, and a
- * playhead running over them. Hold ERASE, hit a pad, and its lane empties.
+ * The screen itself -- the green transport row, the bar strip, the GRID and
+ * STEP editors, the Tempo and Swing windows -- is seq_editor.cpp. This file
+ * keeps the app's lifecycle and what the screen had before concept D, now in
+ * one scene window opened from the bar strip (or POS held): the scenes, x2
+ * and /2, held ERASE, CLEAR, SRC, SYNC, 16 LEVELS, the count-in, BOUNCE and
+ * the way to Arrange and back.
  *
  * BOUNCE plays the sounding scene once, from its bar one, and writes its pads
  * to a clip in the open song project, on the track picked -- where Arrange
  * lays it out with the others.
  *
- * The pads stay the Sampler's: no pad logic here, so they play the kit and
- * record exactly as they do from any other screen. The loop keeps running
- * when the app closes; it lives in the sequencer, not in this screen.
+ * The pads stay the Sampler's: no pad logic here (unless SRC borrows an
+ * instrument), so they play the kit and record exactly as they do from any
+ * other screen. The loop keeps running when the app closes; it lives in the
+ * sequencer, not in this screen.
  */
 
 #include "crosspad-sequencer/SequencerApp.hpp"
+#include "seq_internal.h"
 
 // `class App` lives in a different header per platform, but both derive from
 // crosspad_gui::AppBase<App>, so the lifecycle calls used here are identical.
@@ -45,11 +47,13 @@
 #include "crosspad/sequencer/SequencerController.hpp"
 #include "crosspad/transport/SequencerTransport.hpp"
 #include "crosspad/transport/SongTransport.hpp"
+#include "crosspad/transport/Transport.hpp"
 #include "crosspad/song/ArrangeFocus.hpp"
 #include "crosspad/song/ISongEngine.hpp"
 #include "crosspad-gui/components/mode_overlay.h"
 #include "crosspad-gui/components/transport_bar.h"
 #include "crosspad-gui/components/ui_toast.h"
+#include "crosspad-gui/platform/IGuiPlatform.h"
 #include "crosspad-gui/widgets/gui_helpers.h"
 
 #include "lvgl.h"
@@ -67,19 +71,8 @@
 #include <string>
 #include <vector>
 
-// Encoder navigation is an embedded-only concern -- the simulator drives the UI
-// with a pointer. Snapshot whichever group was active before the app opened and
-// restore that, rather than a global launcher group that goes stale whenever the
-// launcher is rebuilt.
-#ifdef ESP_PLATFORM
-extern "C" {
-  extern lv_indev_t* indev_encoderTop;
-}
-#define SEQ_USE_ENCODER 1
-#endif
-
+namespace seqapp {
 namespace {
-
 /* ── set_text_fmt() is not used here, and this is why ─────────────
  *
  * It frees the label's old text and allocates the new one, but it does not
@@ -108,12 +101,9 @@ static void set_text_fmt(lv_obj_t* label, const char* fmt, ...)
 }
 
 constexpr uint32_t kTickMs = 50;
-constexpr int      kLanes  = 16;
 
 const lv_color_t kBg     = lv_color_hex(0x16181B);
 const lv_color_t kPanel  = lv_color_hex(0x20242A);
-const lv_color_t kLine   = lv_color_hex(0x2C3138);
-const lv_color_t kBarLn  = lv_color_hex(0x4A515B);
 const lv_color_t kText   = lv_color_hex(0xE8EAED);
 const lv_color_t kDim    = lv_color_hex(0x7B828B);
 const lv_color_t kInk    = lv_color_hex(0x16181B);
@@ -121,53 +111,29 @@ const lv_color_t kAccent = lv_color_hex(0xC6FF47);
 const lv_color_t kRec    = lv_color_hex(0xFF5C5C);
 const lv_color_t kPlay   = lv_color_hex(0x4FE0B0);
 const lv_color_t kAmber  = lv_color_hex(0xFFC857);
-const lv_color_t kGridBg = lv_color_hex(0x1B1E22);   ///< darker than a button
-const lv_color_t kWave   = lv_color_hex(0x9CD639);   ///< a note, the export's one colour
-const lv_color_t kPlayhead = lv_color_hex(0x00FF88); ///< mint, like the transport bar at rest
-constexpr int32_t kGridInset = 6;                    ///< the export's first line, inside the panel
-constexpr int32_t kNoteW = 5;                        ///< the export's mark
-constexpr int32_t kNoteH = 6;
-constexpr int32_t kMinStepPx = 6;                    ///< below this a step grid is a smear
 const lv_color_t kHead   = lv_color_hex(0xFFFFFF);
-/// The tempo field while a host's MIDI clock drives the tempo.
-const lv_color_t kHostClock = lv_color_hex(0x4FC3F7);
 
 lv_obj_t* s_root = nullptr;
-lv_obj_t* s_grid = nullptr;
-lv_obj_t* s_bpm = nullptr;
-lv_obj_t* s_syncBtn = nullptr;
-lv_obj_t* s_levelsBtn = nullptr;   ///< the scene window's 16 LEVELS
-lv_obj_t* s_clearBtn = nullptr;
-bool     s_clearArmed = false;           ///< CLEAR pressed once; the second press clears
-uint32_t s_clearArmedAt = 0;
-constexpr uint32_t kClearArmMs = 3000;   ///< how long the first press waits for the second
-lv_obj_t* s_preBtn = nullptr;
-/* The first two soft keys, opened from Arrange or on its own: the way to the
- * arrangement, and the way into the sound the notes play through. */
-lv_obj_t* s_arrBtn = nullptr;
-lv_obj_t* s_editBtn = nullptr;
-lv_obj_t* s_barsLabel = nullptr;
-lv_obj_t* s_quantBtn = nullptr;
-lv_obj_t* s_quantLabel = nullptr;
-lv_obj_t* s_sceneLabel = nullptr;
-/* The scene name is a button: the design's two rows are full to 314 px and
- * the screen it was drawn for had fewer controls than this one, so the four
- * that no longer fit -- the tempo, ADD, DEL, SRC and SYNC -- live behind it.
- * A window for a set of settings is this screen's own idiom already (SWING,
- * BOUNCE), so it is not a new one to learn. */
-lv_obj_t* s_sceneBtn = nullptr;
-lv_obj_t* s_sceneMenu = nullptr;
-lv_group_t* s_sceneGroup = nullptr;
-lv_obj_t* s_eraseBtn = nullptr;
-lv_obj_t* s_recBtn = nullptr;
-lv_obj_t* s_dubBtn = nullptr;
-lv_obj_t* s_playBtn = nullptr;
-lv_obj_t* s_stopBtn = nullptr;
 lv_timer_t* s_timer = nullptr;
+lv_group_t* s_encGroup = nullptr;         ///< the screen's; null without an encoder
 /* Subscribed on the first open and kept: the clock publishes only changes, so
  * a screen opened while the host already drives must find the flag current. */
 crosspad::SubscriptionHandle s_tempoSub = nullptr;
 std::atomic<bool> s_tempoFromHost{false};
+
+/* The scene window and the keys on it that show a state. */
+lv_obj_t*   s_sceneWin   = nullptr;
+lv_group_t* s_sceneGroup = nullptr;
+lv_obj_t*   s_sceneName  = nullptr;
+lv_obj_t*   s_sceneKeys[4] = {};          ///< prev, next, ADD, DEL: not in a track
+lv_obj_t*   s_syncBtn   = nullptr;
+lv_obj_t*   s_levelsBtn = nullptr;
+lv_obj_t*   s_clearBtn  = nullptr;
+lv_obj_t*   s_preBtn    = nullptr;
+lv_obj_t*   s_eraseBtn  = nullptr;
+bool     s_clearArmed = false;            ///< CLEAR pressed once; the second press clears
+uint32_t s_clearArmedAt = 0;
+constexpr uint32_t kClearArmMs = 3000;    ///< how long the first press waits for the second
 
 /* The bounce window: track picker, then progress, then the result. */
 lv_obj_t* s_bounceBox = nullptr;
@@ -175,25 +141,10 @@ lv_obj_t* s_bounceText = nullptr;
 lv_obj_t* s_bounceBar = nullptr;
 lv_obj_t* s_bounceBtn = nullptr;     // Cancel while running, OK after
 bool      s_bouncing = false;
-
-/* What the grid was last drawn from; redrawn whole when it changes. The
- * playhead is the only thing that moves while a scene plays, and only its
- * two columns (where it was, where it is) are redrawn for it: the whole grid
- * every tick kept the LVGL task busy most of the time on the core the card
- * writers share. */
-uint32_t s_drawn = 0;
-int32_t  s_headX = -1;   // screen x of the playhead as drawn, -1 = none
-
-/* The swing window is on every platform; only its encoder group is not. */
-lv_obj_t*   s_swingBox  = nullptr;      ///< the swing window, over the screen
-lv_obj_t*   s_swingText = nullptr;      ///< what it is set to, in words
-lv_obj_t*   s_swingBtn  = nullptr;      ///< SWING on the top row
-lv_obj_t*   s_swingVal  = nullptr;      ///< the amount, turned with the encoder
-lv_obj_t*   s_swingChip[7] = {};        ///< the sampler's steps, 50 to 75
+lv_group_t* s_bounceGroup = nullptr;
 
 /* SRC: what the pads play, and the window that picks it. */
-lv_obj_t* s_srcBtn   = nullptr;         ///< SRC on the transport row
-lv_obj_t* s_srcLabel = nullptr;         ///< its text: KIT, or the instrument
+lv_obj_t* s_srcLabel = nullptr;         ///< SRC's text in the scene window: KIT, or the instrument
 lv_obj_t* s_srcBox   = nullptr;         ///< the picker, over the screen
 lv_obj_t* s_srcList  = nullptr;         ///< the scrolling part of it
 lv_obj_t* s_srcNoteLbl = nullptr;       ///< a failure or "loading", under the list
@@ -204,26 +155,13 @@ lv_obj_t* s_srcClose = nullptr;         ///< below the list; the group is
                                         ///< so it keeps its place in the order
 std::vector<std::string> s_srcLib;      ///< instrument folder names
 bool s_srcListing = false;              ///< a folder request of ours is out
-
-#ifdef SEQ_USE_ENCODER
-lv_group_t* s_encGroup = nullptr;
-lv_group_t* s_prevEncGroup = nullptr;
-lv_group_t* s_bounceGroup = nullptr;
 lv_group_t* s_srcGroup = nullptr;
-lv_group_t* s_swingGroup = nullptr;
-#endif
 
-crosspad::SequencerController* seq()
+/// The encoder back on the screen's own group, from a window closing.
+void encoder_home()
 {
-    return crosspad::getPlatformServices().sequencer;
+    if (lv_indev_t* enc = encoder(); enc && s_encGroup) lv_indev_set_group(enc, s_encGroup);
 }
-
-bool running()
-{
-    auto* sq = seq();
-    return sq && sq->getState() == crosspad::SequencerState::Running;
-}
-
 // ── what the pads play, and so what a take records ─────────────────────────
 
 /* The Sequencer has no sound of its own: it records whatever the pads make,
@@ -307,135 +245,6 @@ void note_name(int note, char* buf, size_t n)
 }
 
 std::shared_ptr<crosspad::InstrumentPadLogic> s_srcPadLogic;   // core owns the behaviour
-
-// ── pattern grid ───────────────────────────────────────────────────────────
-
-void fill(lv_layer_t* layer, int32_t x1, int32_t y1, int32_t x2, int32_t y2,
-          lv_color_t c, lv_opa_t opa)
-{
-    lv_draw_rect_dsc_t d;
-    lv_draw_rect_dsc_init(&d);
-    d.bg_color = c;
-    d.bg_opa = opa;
-    d.radius = 0;
-    lv_area_t a = {x1, y1, x2, y2};
-    lv_draw_rect(layer, &d, &a);
-}
-
-/// The V5 grid, drawn straight into the layer rather than built from objects.
-///
-/// The export lays out 12 rows x 16 boxes plus 17 line objects -- 209 LVGL
-/// objects, tens of kB of the PSRAM the UI lives in on this board, rebuilt on
-/// every hit. The look is the export's to the pixel; the way it gets on
-/// screen is not, and nothing about that is visible.
-///
-/// Sixteen lanes, not the mockup's twelve: there are sixteen pads, and four
-/// of them would have nowhere to show. ROWH follows from that -- 134 px of
-/// grid over 16 lanes is 8, where the export's 12 lanes took 10.
-void grid_draw_cb(lv_event_t* e)
-{
-    auto* sq = seq();
-    lv_layer_t* layer = lv_event_get_layer(e);
-    lv_obj_t* obj = static_cast<lv_obj_t*>(lv_event_get_target(e));
-    if (!sq || !layer) return;
-
-    lv_area_t box;
-    lv_obj_get_content_coords(obj, &box);
-    const int32_t w = lv_area_get_width(&box);
-    const int32_t h = lv_area_get_height(&box);
-    if (w < 32 || h < 16) return;
-
-    const uint8_t scene = sq->getActiveScene();
-    const int bars  = sq->getSceneBars(scene) ? sq->getSceneBars(scene) : 1;
-    const int beats = bars * 4;
-
-    /* The export's own geometry: the first line 6 px inside the grid, and a
-     * step every 18.5 px. It drew 16 steps of a bar; a scene here can be up
-     * to eight bars, so the step is the scene's beat and the division stays
-     * the export's -- strong on the bar, hairline between. */
-    const int32_t x0 = box.x1 + kGridInset;
-    const int32_t gw = w - kGridInset * 2;
-    const int32_t rowH = h / kLanes;
-    if (rowH < 3 || gw < 16) return;
-
-    /* A line per step, strong every fourth, exactly as the export draws it --
-     * at one bar that is its sixteen steps and seventeen lines. A longer
-     * scene would put them 4 px apart and the grid would read as a smear, so
-     * below kMinStepPx the division falls back to the beat. */
-    int divs = beats * 4;
-    if (divs > 0 && gw / divs < kMinStepPx) divs = beats;
-    if (divs < 1) divs = 1;
-    const int strongEvery = (divs == beats) ? 4 : 4;   // a bar, or a beat
-    for (int b = 0; b <= divs; ++b) {
-        const int32_t x = x0 + (int32_t)((int64_t)gw * b / divs);
-        const bool strong = (b % strongEvery) == 0;
-        fill(layer, x, box.y1, x + (strong ? 1 : 0), box.y1 + h - 1,
-             kLine, strong ? LV_OPA_COVER : 150);
-    }
-
-    /* Pad 1 at the bottom, the way the pads sit under your hand. */
-    auto laneY = [&](int pad) { return box.y1 + (kLanes - 1 - pad) * rowH; };
-
-    const uint16_t n = sq->getSceneEventCount(scene);
-    for (uint16_t i = 0; i < n; ++i) {
-        float at = 0.0f;
-        uint8_t pad = 0, vel = 0;
-        if (!sq->getSceneEvent(scene, i, at, pad, vel) || pad >= kLanes) continue;
-        /* One colour, one size, like the export: the row says which pad, so
-         * the mark only has to say that a hit is there. A note held longer
-         * trails a bar as long as it was held, round the loop end if it
-         * reaches past it. */
-        const int32_t x = x0 + (int32_t)(at * gw);
-        const int32_t y = laneY(pad) + (rowH - kNoteH) / 2;
-        const int32_t len = (int32_t)(sq->getSceneEventLength(scene, i) * gw);
-        if (len > kNoteW) {
-            const int32_t end = x + len;
-            fill(layer, x, y, std::min(end, x0 + gw) - 1, y + kNoteH - 1, kWave, LV_OPA_50);
-            if (end > x0 + gw) fill(layer, x0, y, x0 + (end - x0 - gw) - 1, y + kNoteH - 1, kWave, LV_OPA_50);
-        }
-        fill(layer, x, y, x + kNoteW - 1, y + kNoteH - 1, kWave, LV_OPA_COVER);
-    }
-
-    if (s_headX >= 0) {
-        fill(layer, s_headX, box.y1, s_headX + 1, box.y1 + h - 1,
-             kPlayhead, LV_OPA_COVER);
-    }
-}
-
-/// Where the playhead belongs now, in screen x; -1 when stopped.
-int32_t head_x()
-{
-    auto* sq = seq();
-    if (!sq || !s_grid || !running()) return -1;
-    lv_area_t box;
-    lv_obj_get_content_coords(s_grid, &box);
-    const int32_t gw = lv_area_get_width(&box) - 4;
-    return box.x1 + 4 + (int32_t)(sq->getProgress() * gw);
-}
-
-void invalidate_head(int32_t x)
-{
-    if (x < 0 || !s_grid) return;
-    lv_area_t box;
-    lv_obj_get_content_coords(s_grid, &box);
-    lv_area_t a = {x, box.y1, x + 1, box.y2};
-    lv_obj_invalidate_area(s_grid, &a);
-}
-
-/// Everything the grid shows that is not the playhead.
-uint32_t pattern_shape()
-{
-    auto* sq = seq();
-    if (!sq) return 0;
-    const uint8_t s = sq->getActiveScene();
-    const uint16_t n = sq->getSceneEventCount(s);
-    /* A length lands at the release, after its note is already drawn. */
-    uint32_t held = 0;
-    for (uint16_t i = 0; i < n; ++i) held = held * 31u + (uint32_t)(sq->getSceneEventLength(s, i) * 65536.0f);
-    return ((uint32_t)s << 24) ^ ((uint32_t)sq->getSceneBars(s) << 16) ^
-           n ^ ((uint32_t)sq->getSceneCount() << 20) ^ held;
-}
-
 // ── state on the buttons ───────────────────────────────────────────────────
 
 /* Only what changed: setting a style, even to the value it has, refreshes the
@@ -454,277 +263,16 @@ void set_text(lv_obj_t* l, const char* text)
     if (l && std::strcmp(lv_label_get_text(l), text) != 0) lv_label_set_text(l, text);
 }
 
-/* ── an Arrange track's seq: is this screen one, and in what colour ───────
- * Opened from Arrange, this screen is one track of a song; opened on its own
- * it is the groove sequencer it has always been. The actions that go with it
- * are further down, by scene_step(). */
-bool in_track()
-{
-    const crosspad::ArrangeFocus& f = crosspad::arrangeFocus();
-    return f.held() && f.seq;
-}
-
-lv_color_t track_ink()
-{
-    return crosspad::arrangeFocus().source == crosspad::SeqSource::Pitch
-        ? lv_color_hex(0xA77BF0)      // Pitch Play's purple
-        : kAmber;                     // the Sampler's amber
-}
-
-crosspad::ISongEngine* songs();
-
-void sync_ui()
-{
-    auto* sq = seq();
-    if (!sq) return;
-
-    const bool run = running();
-    const auto mode = sq->getMode();
-    const bool rec = run && mode == crosspad::SequencerMode::Record;
-    const bool dub = run && mode == crosspad::SequencerMode::Overdub;
-    paint(s_recBtn,  rec ? kRec : kPanel, rec);
-    paint(s_dubBtn,  dub ? kRec : kPanel, dub);
-
-    /* Counting in: the take's button counts down the beats left, amber, and
-     * turns red on its beat one. */
-    const uint8_t left = sq->getCountInLeft();
-    lv_obj_t* waiting = !left ? nullptr
-                      : (mode == crosspad::SequencerMode::Overdub ? s_dubBtn : s_recBtn);
-    char buf[24];
-    if (waiting) {
-        paint(waiting, kAmber, true);
-        std::snprintf(buf, sizeof(buf), "%u", (unsigned)left);
-        set_text(lv_obj_get_child(waiting, 0), buf);
-    }
-    /* REC and DUB moved to the transport bar, so these are null here now and
-     * only the count-in above still writes to one when a screen has them. */
-    if (s_recBtn && waiting != s_recBtn) set_text(lv_obj_get_child(s_recBtn, 0), "REC");
-    if (s_dubBtn && waiting != s_dubBtn) set_text(lv_obj_get_child(s_dubBtn, 0), "DUB");
-    paint(s_preBtn, sq->getCountIn() ? kAmber : kPanel, sq->getCountIn());
-    /* The amount on the button: a feel you cannot see the value of is one you
-     * cannot put back where it was. */
-    if (s_swingBtn) {
-        const uint8_t sw = sq->getSwing();
-        paint(s_swingBtn, sw ? kAmber : kPanel, sw != 0);
-        /* The amount always on the key, the way the export writes it: 78 px
-         * holds "SWING 100%" in font 10, and a feel you cannot see the value
-         * of is one you cannot put back where it was. */
-        char sb[16];
-        std::snprintf(sb, sizeof(sb), "SWING %u%%", (unsigned)sw);
-        set_text(lv_obj_get_child(s_swingBtn, 0), sb);
-    }
-    paint(s_playBtn, (run && !rec && !dub) ? kPlay : kPanel, run && !rec && !dub);
-    paint(s_stopBtn, kPanel, false);
-    /* CLEAR asked once: red, and saying what the second press does, until it
-     * is pressed again or the moment passes. */
-    if (s_clearArmed && lv_tick_elaps(s_clearArmedAt) > kClearArmMs) s_clearArmed = false;
-    if (s_clearBtn) {
-        paint(s_clearBtn, s_clearArmed ? kRec : kPanel, s_clearArmed);
-        set_text(lv_obj_get_child(s_clearBtn, 0), s_clearArmed ? "SURE?" : "CLEAR");
-    }
-    if (auto* se = crosspad::getPlatformServices().songEngine) {
-        bool sync = false;
-        {
-            std::lock_guard<std::recursive_mutex> l(se->songMutex());
-            sync = se->song().syncSeq;
-        }
-        paint(s_syncBtn, sync ? kAccent : kPanel, sync);
-    }
-    if (!sq->isErasing()) paint(s_eraseBtn, kPanel, false);
-
-    const bool off = sq->getQuantization() == crosspad::Quantization::Off;
-    paint(s_quantBtn, off ? kAmber : kPanel, off);
-    const char* q = "1/16";
-    switch (sq->getQuantization()) {
-        case crosspad::Quantization::Quarter:          q = "1/4";   break;
-        case crosspad::Quantization::Eighth:           q = "1/8";   break;
-        case crosspad::Quantization::EighthTriplet:    q = "1/8T";  break;
-        case crosspad::Quantization::SixteenthTriplet: q = "1/16T"; break;
-        case crosspad::Quantization::ThirtySecond:     q = "1/32";  break;
-        case crosspad::Quantization::Off:              q = "free";  break;
-        default: break;
-    }
-    set_text(s_quantLabel, q);
-
-    const uint8_t active = sq->getActiveScene();
-    const uint8_t pending = sq->getPendingScene();
-    const uint8_t bars = sq->getSceneBars(active) ? sq->getSceneBars(active) : 1;
-    std::snprintf(buf, sizeof(buf), "%ub", (unsigned)bars);
-    set_text(s_barsLabel, buf);
-
-    /* In an Arrange track's context the name is the track, because that is
-     * what the player is working on -- which scene it plays is the track's
-     * business and shows in Arrange's lane. The colour is the sound it plays
-     * through, the same amber or purple the track's badge carries there. */
-    if (in_track()) {
-        /* Which block of the track: the bar it starts on. */
-        const auto* se = crosspad::getPlatformServices().songEngine;
-        const int32_t at = se ? se->seqEditBar() : -1;
-        const uint32_t bar = at >= 0 ? (uint32_t)at : crosspad::arrangeFocus().bar;
-        std::snprintf(buf, sizeof(buf), "T%u B%u", (unsigned)(crosspad::arrangeFocus().track + 1), (unsigned)(bar + 1));
-        set_text(s_sceneLabel, buf);
-        const lv_color_t ink = track_ink();
-        if (!lv_color_eq(lv_obj_get_style_text_color(s_sceneLabel, LV_PART_MAIN), ink)) {
-            lv_obj_set_style_text_color(s_sceneLabel, ink, 0);
-        }
-    } else
-    /* The scene you asked for, amber until the loop end hands it over. */
-    if (pending != active) {
-        /* No spaces around the separators, as the design writes it. It also
-         * bounds the label: eight scenes is the most there can be, so the
-         * widest this gets is "Seq 8>8" -- seven characters, which montserrat
-         * 14 draws in about 49 px of the 56 the design gives the name. With
-         * the spaces it was nine and overflowed the chip into the arrows. */
-        std::snprintf(buf, sizeof(buf), "Seq %u>%u", (unsigned)(active + 1), (unsigned)(pending + 1));
-    } else {
-        std::snprintf(buf, sizeof(buf), "Seq %u/%u", (unsigned)(active + 1), (unsigned)sq->getSceneCount());
-    }
-    if (!in_track()) {
-        set_text(s_sceneLabel, buf);
-        const lv_color_t sceneInk = pending != active ? kAmber : kText;
-        if (!lv_color_eq(lv_obj_get_style_text_color(s_sceneLabel, LV_PART_MAIN), sceneInk)) {
-            lv_obj_set_style_text_color(s_sceneLabel, sceneInk, 0);
-        }
-    }
-
-    if (s_bpm) {
-        std::snprintf(buf, sizeof(buf), "%03d", (int)lroundf(sq->getBpm()));
-        set_text(lv_obj_get_child(s_bpm, 0), buf);
-        /* Blue while a host's MIDI clock drives the tempo. */
-        const lv_color_t field = s_tempoFromHost.load(std::memory_order_relaxed) ? kHostClock : kPanel;
-        if (!lv_color_eq(lv_obj_get_style_bg_color(s_bpm, LV_PART_MAIN), field)) {
-            lv_obj_set_style_bg_color(s_bpm, field, 0);
-        }
-    }
-}
-
-void bounce_progress();
-void src_poll();
-
-void tick_cb(lv_timer_t*)
-{
-    /* What changed in the scene goes back to the block it is. */
-    if (in_track()) {
-        if (auto* se = crosspad::getPlatformServices().songEngine) se->syncSeqEdit();
-    }
-    if (s_bouncing) bounce_progress();
-    src_poll();
-    sync_ui();
-    const uint32_t shape = pattern_shape();
-    const int32_t x = head_x();
-    if (shape != s_drawn) {
-        s_drawn = shape;
-        s_headX = x;
-        if (s_grid) lv_obj_invalidate(s_grid);
-    } else if (x != s_headX) {
-        invalidate_head(s_headX);
-        s_headX = x;
-        invalidate_head(s_headX);
-    }
-}
+void sync_ui();
+void changed();
+void src_sync();
+void src_cb(lv_event_t*);
+void bounce_cb(lv_event_t*);
+lv_obj_t* make_row(lv_obj_t* parent, int32_t h);
 
 // ── actions ────────────────────────────────────────────────────────────────
 
-/// The tempo goes to the clock at once -- the pattern is rescaled with it, so
-/// a take keeps its place in the bar -- and sequences.json carries it with
-/// the scenes. It is the groove's, not the kit's: another kit plays it as is.
-void bpm_cb(lv_event_t* e)
-{
-    auto* sq = seq();
-    lv_obj_t* b = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
-    if (!sq || !b) return;
-    lv_group_t* g = lv_obj_get_group(b);
-    const lv_event_code_t code = lv_event_get_code(e);
-    if (code == LV_EVENT_CLICKED) {
-        /* The encoder's second click, or a tap: leave edit mode, or enter it. */
-        if (g) {
-            const bool editing = lv_group_get_editing(g) && lv_group_get_focused(g) == b;
-            lv_group_focus_obj(b);
-            lv_group_set_editing(g, !editing);
-        }
-        return;
-    }
-    if (code == LV_EVENT_FOCUSED || code == LV_EVENT_DEFOCUSED) {
-        /* Let go of (a click, a long press, focus moving on): the tempo is the
-         * instrument's, and the open song takes it now. Nothing to do when
-         * nothing was turned. */
-        if (!(g && lv_group_get_editing(g) && lv_group_get_focused(g) == b)) crosspad::transportCommitTempo();
-        return;
-    }
-    const uint32_t key = lv_event_get_key(e);
-    const int step = key == LV_KEY_RIGHT || key == LV_KEY_UP ? 1 : (key == LV_KEY_LEFT || key == LV_KEY_DOWN ? -1 : 0);
-    /* The DAW's clock owns the tempo while it drives: a turn changes
-     * nothing, and sequences.json is left alone. */
-    if (!step || s_tempoFromHost.load(std::memory_order_relaxed)) return;
-    const int32_t v = std::max<int32_t>((int32_t)crosspad::SequencerLimits::MIN_BPM,
-                      std::min<int32_t>((int32_t)crosspad::SequencerLimits::MAX_BPM,
-                                        (int32_t)lroundf(sq->getBpm()) + step));
-    crosspad::transportSetTempo((float)v);
-    sync_ui();
-}
-
-/// A bar of click before a take started from a stop, so the first hit lands
-/// on beat one instead of on the button press.
-void pre_cb(lv_event_t*)
-{
-    if (auto* sq = seq()) sq->setCountIn(!sq->getCountIn());
-    sync_ui();
-}
-
-void bars_cb(lv_event_t*)
-{
-    auto* sq = seq();
-    if (!sq) return;
-    const uint8_t s = sq->getActiveScene();
-    const uint8_t bars = sq->getSceneBars(s);
-    sq->setSceneBars(s, (bars >= 8) ? 1 : (uint8_t)(bars ? bars * 2 : 1));
-    sync_ui();
-}
-
-/* The design gives the length a - and a + of its own beside the readout,
- * which beats one button that cycles 1-2-4-8 and wraps: a shorter scene is
- * one press back, not three forward. */
-void len_dn_cb(lv_event_t*)
-{
-    auto* sq = seq();
-    if (!sq) return;
-    const uint8_t sc = sq->getActiveScene();
-    const uint8_t bars = sq->getSceneBars(sc);
-    if (bars > 1) sq->setSceneBars(sc, (uint8_t)(bars / 2));
-    sync_ui();
-}
-
-void len_up_cb(lv_event_t*)
-{
-    auto* sq = seq();
-    if (!sq) return;
-    const uint8_t sc = sq->getActiveScene();
-    const uint8_t bars = sq->getSceneBars(sc);
-    if (bars < 8) sq->setSceneBars(sc, (uint8_t)(bars ? bars * 2 : 1));
-    sync_ui();
-}
-
-/// 1/4, 1/8, 1/8T, 1/16, 1/16T, 1/32, free, and round again. The triplets sit
-/// where they belong by density -- three to the beat is between two and four --
-/// so one way round the button is coarse to fine and nothing jumps back. Free
-/// stands one press past the finest, because a part with feel in it is ruined by
-/// the same snap that flatters most playing.
-void quant_cb(lv_event_t*)
-{
-    auto* sq = seq();
-    if (!sq) return;
-    using Q = crosspad::Quantization;
-    static const Q kRound[] = {Q::Quarter, Q::Eighth, Q::EighthTriplet, Q::Sixteenth,
-                               Q::SixteenthTriplet, Q::ThirtySecond, Q::Off};
-    constexpr size_t kCount = sizeof(kRound) / sizeof(kRound[0]);
-    const Q now = sq->getQuantization();
-    size_t i = 0;
-    while (i < kCount && kRound[i] != now) ++i;
-    sq->setQuantization(kRound[i + 1 < kCount ? i + 1 : 0]);   // nothing known: back to 1/4
-    sync_ui();
-}
-
-void double_cb(lv_event_t*) { if (auto* sq = seq()) sq->doubleScene(sq->getActiveScene()); sync_ui(); }
+void double_cb(lv_event_t*) { if (auto* sq = seq()) sq->doubleScene(sq->getActiveScene()); changed(); }
 
 /// CLEAR: every note of the scene on show goes; the scene stays, with its
 /// length and its feel. Asked twice, as DEL is in the pad editor -- a whole
@@ -740,9 +288,9 @@ void clear_cb(lv_event_t*)
         s_clearArmed = false;
         sq->eraseSeq((int8_t)sq->getActiveScene());
     }
-    sync_ui();
+    changed();
 }
-void halve_cb(lv_event_t*)  { if (auto* sq = seq()) sq->halveScene(sq->getActiveScene()); sync_ui(); }
+void halve_cb(lv_event_t*)  { if (auto* sq = seq()) sq->halveScene(sq->getActiveScene()); changed(); }
 
 /* ── an Arrange track's seq ────────────────────────────────────────────────
  * Opened from Arrange (its SEQ card, or CLIP EDIT on a seq block), this
@@ -876,15 +424,15 @@ void scene_step(int d)
     if (!n) return;
     const uint8_t next = (uint8_t)((sq->getPendingScene() + n + d) % n);
     sq->selectScene(next);
-    sync_ui();
+    changed();
 }
 void scene_prev_cb(lv_event_t*) { scene_step(-1); }
 void scene_next_cb(lv_event_t*) { scene_step(+1); }
 
 /// Minus drops the scene on show, plus appends an empty one and goes to it.
 /// The last scene never goes -- a kit has to have somewhere to record.
-void scene_del_cb(lv_event_t*) { if (auto* sq = seq(); sq && !in_track()) sq->removeScene(sq->getActiveScene()); sync_ui(); }
-void scene_add_cb(lv_event_t*) { if (auto* sq = seq(); sq && !in_track()) sq->addScene(); sync_ui(); }
+void scene_del_cb(lv_event_t*) { if (auto* sq = seq(); sq && !in_track()) sq->removeScene(sq->getActiveScene()); changed(); }
+void scene_add_cb(lv_event_t*) { if (auto* sq = seq(); sq && !in_track()) sq->addScene(); changed(); }
 
 /// Held, not toggled: hold it (the encoder's button or a finger) and hit
 /// pads -- each pad hit leaves the sounding scene. Letting go ends it.
@@ -896,11 +444,6 @@ void erase_cb(lv_event_t* e)
     if (auto* sq = seq()) sq->setErasing(on);
     paint(s_eraseBtn, on ? kRec : kPanel, on);
 }
-
-// ── transport, alone or with the song ──────────────────────────────────────
-
-crosspad::ISongEngine* songs() { return crosspad::getPlatformServices().songEngine; }
-
 
 void sync_cb(lv_event_t*)
 {
@@ -914,24 +457,14 @@ void sync_cb(lv_event_t*)
     sync_ui();
 }
 
-
-/* PLAY, STOP, REC and DUB used to be four buttons on this screen, with the
- * song-synced start, the counted-in take, the second REC that closes a take
- * and the stop that takes the song with it. They are in the transport bar
- * now, and those four rules went with them into
- * crosspad::SequencerTransport -- not dropped. start_with_song() went too.
- */
-
 // ── bounce ─────────────────────────────────────────────────────────────────
 
 void bounce_close()
 {
     if (!s_bounceBox) return;
-#ifdef SEQ_USE_ENCODER
-    if (indev_encoderTop && s_encGroup) lv_indev_set_group(indev_encoderTop, s_encGroup);
+    encoder_home();
     lv_group_delete_deferred(s_bounceGroup);          // its OK/Cancel click is still being read
     s_bounceGroup = nullptr;
-#endif
     lv_obj_delete_async(s_bounceBox);
     s_bounceBox = s_bounceText = s_bounceBar = s_bounceBtn = nullptr;
     s_bouncing = false;
@@ -944,86 +477,6 @@ void bounce_close_cb(lv_event_t*)
         return;
     }
     bounce_close();
-}
-
-/* Both window makers hang callbacks that are written below them, and they use
- * the row helper the main screen is built with. */
-void swing_val_cb(lv_event_t* e);
-void swing_set_cb(lv_event_t* e);
-lv_obj_t* make_row(lv_obj_t* parent, int32_t h);
-
-/// The amount, as a button the encoder turns: the idiom the tempo uses, so the
-/// gesture is the one already learned on the screen behind.
-lv_obj_t* swing_value(lv_obj_t* parent)
-{
-    lv_obj_t* b = lv_CreateEditableButton(parent);
-    lv_obj_set_size(b, 56, 26);
-    lv_obj_set_style_pad_all(b, 0, 0);
-    lv_obj_set_style_radius(b, 6, 0);
-    lv_obj_set_style_shadow_width(b, 0, 0);
-    lv_obj_set_style_bg_color(b, kPanel, 0);
-    lv_obj_set_style_bg_color(b, kAccent, LV_STATE_EDITED);
-    lv_obj_set_style_text_color(b, kText, 0);
-    lv_obj_set_style_text_color(b, kInk, LV_STATE_EDITED);
-    lv_obj_set_style_outline_color(b, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
-    lv_obj_t* l = lv_label_create(b);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
-    lv_obj_add_flag(l, LV_OBJ_FLAG_EVENT_BUBBLE);
-    lv_obj_center(l);
-    lv_obj_add_event_cb(b, swing_val_cb, LV_EVENT_KEY, nullptr);
-    lv_obj_add_event_cb(b, swing_val_cb, LV_EVENT_CLICKED, nullptr);
-#ifdef SEQ_USE_ENCODER
-    if (s_swingGroup) lv_group_add_obj(s_swingGroup, b);
-#endif
-    return b;
-}
-
-/// One of the sampler's steps: a chip in a row, not a row of its own -- seven
-/// of them would not fit the screen and a step is one number.
-lv_obj_t* swing_chip(lv_obj_t* parent, const char* text, void* intensity)
-{
-    lv_obj_t* b = lv_button_create(parent);
-    lv_obj_set_size(b, 40, 24);
-    lv_obj_set_style_pad_all(b, 0, 0);
-    lv_obj_set_style_radius(b, 5, 0);
-    lv_obj_set_style_shadow_width(b, 0, 0);
-    lv_obj_set_style_bg_color(b, kPanel, 0);
-    lv_obj_set_style_outline_color(b, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
-    lv_obj_add_event_cb(b, swing_set_cb, LV_EVENT_CLICKED, intensity);
-    lv_obj_t* l = lv_label_create(b);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(l, kText, 0);
-    lv_label_set_text(l, text);
-    lv_obj_center(l);
-#ifdef SEQ_USE_ENCODER
-    if (s_swingGroup) lv_group_add_obj(s_swingGroup, b);
-#endif
-    return b;
-}
-
-/// A row of the swing window. Its own maker rather than the bounce one, which
-/// adds itself to that window's group.
-lv_obj_t* swing_button(lv_obj_t* parent, const char* text, lv_event_cb_t cb, void* ud)
-{
-    lv_obj_t* b = lv_button_create(parent);
-    lv_obj_set_size(b, LV_PCT(100), 24);
-    lv_obj_set_style_radius(b, 6, 0);
-    lv_obj_set_style_shadow_width(b, 0, 0);
-    lv_obj_set_style_bg_color(b, kPanel, 0);
-    lv_obj_set_style_outline_color(b, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
-    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
-    lv_obj_t* l = lv_label_create(b);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(l, kText, 0);
-    lv_label_set_text(l, text);
-    lv_obj_center(l);
-#ifdef SEQ_USE_ENCODER
-    if (s_swingGroup) lv_group_add_obj(s_swingGroup, b);
-#endif
-    return b;
 }
 
 lv_obj_t* bounce_button(lv_obj_t* parent, const char* text, lv_event_cb_t cb, void* ud)
@@ -1040,9 +493,7 @@ lv_obj_t* bounce_button(lv_obj_t* parent, const char* text, lv_event_cb_t cb, vo
     lv_obj_set_style_text_color(l, kText, 0);
     lv_label_set_text(l, text);
     lv_obj_center(l);
-#ifdef SEQ_USE_ENCODER
     if (s_bounceGroup) lv_group_add_obj(s_bounceGroup, b);
-#endif
     return b;
 }
 
@@ -1056,9 +507,7 @@ void bounce_track_cb(lv_event_t* e)
     const uint8_t scene = sq->getActiveScene();
 
     lv_obj_clean(s_bounceBox);
-#ifdef SEQ_USE_ENCODER
     if (s_bounceGroup) lv_group_remove_all_objs(s_bounceGroup);
-#endif
     s_bounceText = lv_label_create(s_bounceBox);
     lv_obj_set_style_text_color(s_bounceText, kText, 0);
     lv_obj_set_width(s_bounceText, LV_PCT(100));
@@ -1071,9 +520,7 @@ void bounce_track_cb(lv_event_t* e)
     lv_obj_set_style_bg_color(s_bounceBar, kPanel, LV_PART_MAIN);
     lv_obj_set_style_bg_color(s_bounceBar, kRec, LV_PART_INDICATOR);
     s_bounceBtn = bounce_button(s_bounceBox, "Cancel", bounce_close_cb, nullptr);
-#ifdef SEQ_USE_ENCODER
     if (s_bounceGroup) lv_group_focus_obj(s_bounceBtn);
-#endif
 
     /* The take needs a ring in PSRAM, and PSRAM is what the UI runs out of.
      * Decoded icons are the part of it that costs nothing to give back: they
@@ -1297,11 +744,9 @@ void src_poll()
 void src_close()
 {
     if (!s_srcBox) return;
-#ifdef SEQ_USE_ENCODER
-    if (indev_encoderTop && s_encGroup) lv_indev_set_group(indev_encoderTop, s_encGroup);
+    encoder_home();
     lv_group_delete_deferred(s_srcGroup);   // the click that closed it is still being read
     s_srcGroup = nullptr;
-#endif
     lv_obj_delete_async(s_srcBox);
     s_srcBox = s_srcList = s_srcNoteLbl = s_srcOctLbl = s_srcChordLbl = nullptr;
     s_srcClose = nullptr;
@@ -1339,9 +784,7 @@ lv_obj_t* src_button(lv_obj_t* parent, const char* text, lv_event_cb_t cb, void*
     lv_obj_set_style_text_color(l, on ? kInk : kText, 0);
     lv_label_set_text(l, text);
     lv_obj_center(l);
-#ifdef SEQ_USE_ENCODER
     if (s_srcGroup) lv_group_add_obj(s_srcGroup, b);
-#endif
     return b;
 }
 
@@ -1387,7 +830,6 @@ void src_fill()
     }
     if (s_srcNoteLbl) set_text(s_srcNoteLbl, s_srcNote.c_str());
 
-#ifdef SEQ_USE_ENCODER
     /* The list's new buttons were appended to the group; move the three
      * below it back behind them so turning the encoder still walks the
      * window top to bottom. */
@@ -1398,7 +840,6 @@ void src_fill()
             lv_group_add_obj(s_srcGroup, o);
         }
     }
-#endif
 }
 
 void src_cb(lv_event_t*)
@@ -1416,10 +857,8 @@ void src_cb(lv_event_t*)
     lv_obj_set_flex_flow(s_srcBox, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(s_srcBox, LV_OBJ_FLAG_SCROLLABLE);
 
-#ifdef SEQ_USE_ENCODER
     s_srcGroup = lv_group_create();
-    if (indev_encoderTop) lv_indev_set_group(indev_encoderTop, s_srcGroup);
-#endif
+    if (lv_indev_t* enc = encoder()) lv_indev_set_group(enc, s_srcGroup);
 
     lv_obj_t* title = lv_label_create(s_srcBox);
     lv_obj_set_style_text_color(title, kText, 0);
@@ -1471,9 +910,7 @@ void src_cb(lv_event_t*)
     lv_obj_add_event_cb(close, src_close_cb, LV_EVENT_CLICKED, nullptr);
     lv_obj_center(lv_label_create(close));
     lv_label_set_text(lv_obj_get_child(close, 0), "Close");
-#ifdef SEQ_USE_ENCODER
     if (s_srcGroup) { lv_group_add_obj(s_srcGroup, close); lv_group_focus_obj(close); }
-#endif
 
     /* Ask the card what is in the library; src_poll() fills the list when the
      * answer comes. The window opens with whatever was last read. */
@@ -1483,192 +920,6 @@ void src_cb(lv_event_t*)
         }
     }
     src_fill();
-}
-
-// ── swing ──────────────────────────────────────────────────────────────────
-
-/* Swing is late, not moved: every second subdivision sounds a share of one
- * later, the pattern keeps its straight positions, and turning it off puts the
- * feel back exactly where it was. It is applied on the way out (see
- * PatternSequencer::swung), and a take recorded while it is on is pulled back
- * to the straight grid first -- the player aims at what they hear.
- *
- * Its own window because it is two settings, not one: how much, and which
- * subdivision. A button that only cycled through amounts would make the second
- * one unreachable, and a hold-to-edit knob would hide both. */
-
-void swing_close()
-{
-    if (!s_swingBox) return;
-#ifdef SEQ_USE_ENCODER
-    if (indev_encoderTop && s_encGroup) lv_indev_set_group(indev_encoderTop, s_encGroup);
-    lv_group_delete_deferred(s_swingGroup);   // the click that closed it is still being read
-    s_swingGroup = nullptr;
-#endif
-    lv_obj_delete_async(s_swingBox);
-    s_swingBox = s_swingText = s_swingVal = nullptr;
-    for (auto& c : s_swingChip) c = nullptr;
-    sync_ui();
-}
-
-void swing_close_cb(lv_event_t*) { swing_close(); }
-
-/* The steps a sampler's swing knob clicks through, 50 % to 75 %, and what each
- * is on the 0..100 scale: intensity = (sampler - 50) * 4. The triplet one is
- * the exception -- those machines print 66 % and mean two thirds of the way
- * through the pair, which is 67 here, so the chip says 66 and sets the feel
- * rather than the rounding. */
-struct SwingStep { uint8_t sampler; uint8_t intensity; };
-const SwingStep kSwingSteps[7] = {
-    {50, 0}, {54, 16}, {58, 32}, {62, 48}, {66, 67}, {70, 80}, {75, 100},
-};
-
-/// What it is set to, in the two numbers a player might be thinking in.
-void swing_paint()
-{
-    auto* sq = seq();
-    if (!sq) return;
-    const uint8_t pct = sq->getSwing();
-    const uint8_t per = sq->getSwingPerBeat();
-    if (s_swingVal) {
-        char v[8];
-        std::snprintf(v, sizeof(v), "%u", (unsigned)pct);
-        set_text(lv_obj_get_child(s_swingVal, 0), v);
-    }
-    if (s_swingText) {
-        if (!pct) {
-            set_text(s_swingText, "straight -- every subdivision on its own line");
-        } else {
-            set_text_fmt(s_swingText, "1/%u   .   sampler %u %%%s",
-                         (unsigned)(per * 4), (unsigned)(50 + pct / 4),
-                         pct >= 66 && pct <= 68 ? "   .   triplet feel" : "");
-        }
-    }
-    /* The step it is standing on, lit. Turned off a step, nothing is lit --
-     * which is the honest answer. */
-    for (int i = 0; i < 7; ++i) {
-        if (!s_swingChip[i]) continue;
-        const bool on = kSwingSteps[i].intensity == pct;
-        lv_obj_set_style_bg_color(s_swingChip[i], on ? kAmber : kPanel, 0);
-        if (lv_obj_t* l = lv_obj_get_child(s_swingChip[i], 0)) {
-            lv_obj_set_style_text_color(l, on ? kInk : kText, 0);
-        }
-    }
-}
-
-/// The amount, turned: focus it, press to take it, a point per detent, press
-/// again to let go -- the same way the tempo is turned on the screen behind.
-void swing_val_cb(lv_event_t* e)
-{
-    auto* sq = seq();
-    lv_obj_t* b = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
-    if (!sq || !b) return;
-    lv_group_t* g = lv_obj_get_group(b);
-    if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
-        if (g) {
-            const bool editing = lv_group_get_editing(g) && lv_group_get_focused(g) == b;
-            lv_group_focus_obj(b);
-            lv_group_set_editing(g, !editing);
-        }
-        return;
-    }
-    const uint32_t key = lv_event_get_key(e);
-    const int step = key == LV_KEY_RIGHT || key == LV_KEY_UP ? 1
-                   : (key == LV_KEY_LEFT || key == LV_KEY_DOWN ? -1 : 0);
-    if (!step) return;
-    const int now = (int)sq->getSwing() + step;
-    sq->setSwing((uint8_t)(now < 0 ? 0 : (now > 100 ? 100 : now)));
-    swing_paint();
-}
-
-void swing_set_cb(lv_event_t* e)
-{
-    auto* sq = seq();
-    if (!sq) return;
-    sq->setSwing((uint8_t)(intptr_t)lv_event_get_user_data(e));
-    swing_paint();
-}
-
-void swing_unit_cb(lv_event_t* e)
-{
-    auto* sq = seq();
-    if (!sq) return;
-    sq->setSwingPerBeat(sq->getSwingPerBeat() == 2 ? 4 : 2);
-    swing_paint();
-    /* The button says which one it is, so it has to be repainted too. */
-    if (lv_obj_t* b = static_cast<lv_obj_t*>(lv_event_get_current_target(e))) {
-        if (lv_obj_t* l = lv_obj_get_child(b, 0)) {
-            set_text_fmt(l, "Swing the 1/%u", (unsigned)(sq->getSwingPerBeat() * 4));
-        }
-    }
-}
-
-void swing_cb(lv_event_t*)
-{
-    auto* sq = seq();
-    if (!sq || s_swingBox) return;
-
-    s_swingBox = lv_obj_create(s_root);
-    lv_obj_remove_style_all(s_swingBox);
-    lv_obj_set_size(s_swingBox, LV_PCT(100), LV_PCT(100));
-    lv_obj_add_flag(s_swingBox, LV_OBJ_FLAG_FLOATING);
-    lv_obj_set_style_bg_color(s_swingBox, kBg, 0);
-    lv_obj_set_style_bg_opa(s_swingBox, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(s_swingBox, 8, 0);
-    lv_obj_set_style_pad_row(s_swingBox, 4, 0);
-    lv_obj_set_flex_flow(s_swingBox, LV_FLEX_FLOW_COLUMN);
-    lv_obj_remove_flag(s_swingBox, LV_OBJ_FLAG_SCROLLABLE);
-#ifdef SEQ_USE_ENCODER
-    s_swingGroup = lv_group_create();
-    if (indev_encoderTop) lv_indev_set_group(indev_encoderTop, s_swingGroup);
-#endif
-
-    /* Whose it is: swing is the scene's own, and in a song the scene is the
-     * track's -- every track has its feel. */
-    lv_obj_t* title = lv_label_create(s_swingBox);
-    lv_obj_set_style_text_color(title, kText, 0);
-    if (in_track()) set_text_fmt(title, "SWING  -  track %d", crosspad::arrangeFocus().track + 1);
-    else            set_text_fmt(title, "SWING  -  Seq %u", (unsigned)(sq->getActiveScene() + 1));
-
-    s_swingText = lv_label_create(s_swingBox);
-    lv_obj_set_style_text_font(s_swingText, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(s_swingText, kAmber, 0);
-    lv_label_set_long_mode(s_swingText, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(s_swingText, LV_PCT(100));
-    lv_label_set_text(s_swingText, "");
-
-    /* The amount, big, with the scale beside it: one knob from nothing to as
-     * far as those machines go. */
-    lv_obj_t* amount = make_row(s_swingBox, 30);
-    lv_obj_t* tag = lv_label_create(amount);
-    lv_obj_set_style_text_font(tag, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(tag, kDim, 0);
-    lv_label_set_text(tag, "AMOUNT");
-    s_swingVal = swing_value(amount);
-    lv_obj_t* of = lv_label_create(amount);
-    lv_obj_set_style_text_font(of, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(of, kDim, 0);
-    lv_label_set_text(of, "of 100");
-
-    char unit[20];
-    lv_snprintf(unit, sizeof(unit), "Swing the 1/%u", (unsigned)(sq->getSwingPerBeat() * 4));
-    swing_button(s_swingBox, unit, swing_unit_cb, nullptr);
-
-    /* The sampler's own steps, in a row: the numbers printed on those machines,
-     * so a groove learned on one lands here by name. */
-    lv_obj_t* steps = make_row(s_swingBox, 26);
-    for (int i = 0; i < 7; ++i) {
-        char label[8];
-        lv_snprintf(label, sizeof(label), "%u", (unsigned)kSwingSteps[i].sampler);
-        s_swingChip[i] = swing_chip(steps, label, (void*)(intptr_t)kSwingSteps[i].intensity);
-    }
-
-    swing_button(s_swingBox, LV_SYMBOL_OK "  Done", swing_close_cb, nullptr);
-
-    swing_paint();
-#ifdef SEQ_USE_ENCODER
-    if (s_swingGroup) lv_group_focus_obj(s_swingVal);
-#endif
 }
 
 void bounce_cb(lv_event_t*)
@@ -1686,10 +937,8 @@ void bounce_cb(lv_event_t*)
     lv_obj_set_style_pad_all(s_bounceBox, 8, 0);
     lv_obj_set_style_pad_row(s_bounceBox, 5, 0);
     lv_obj_set_flex_flow(s_bounceBox, LV_FLEX_FLOW_COLUMN);
-#ifdef SEQ_USE_ENCODER
     s_bounceGroup = lv_group_create();
-    if (indev_encoderTop) lv_indev_set_group(indev_encoderTop, s_bounceGroup);
-#endif
+    if (lv_indev_t* enc = encoder()) lv_indev_set_group(enc, s_bounceGroup);
 
     std::string project;
     int offered = 0;   // the tracks in use and the next free one, never fewer than four
@@ -1724,176 +973,6 @@ void bounce_cb(lv_event_t*)
     lv_obj_set_height(bounce_button(s_bounceBox, "Cancel", bounce_close_cb, nullptr), 24);
 }
 
-// ── building ───────────────────────────────────────────────────────────────
-
-lv_obj_t* make_button(lv_obj_t* parent, int32_t w, int32_t h, const char* text,
-                      lv_event_cb_t cb, void* ud = nullptr)
-{
-    lv_obj_t* b = lv_button_create(parent);
-    lv_obj_set_size(b, w, h);
-    lv_obj_set_style_pad_all(b, 0, 0);
-    lv_obj_set_style_radius(b, 4, 0);
-    lv_obj_set_style_shadow_width(b, 0, 0);
-    lv_obj_set_style_bg_color(b, kPanel, 0);
-    lv_obj_set_style_bg_color(b, lv_color_hex(0x2C3239), LV_STATE_PRESSED);
-    lv_obj_set_style_outline_color(b, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
-    if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
-    lv_obj_t* l = lv_label_create(b);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(l, kText, 0);
-    lv_label_set_text(l, text);
-    lv_obj_center(l);
-#ifdef SEQ_USE_ENCODER
-    if (s_encGroup) lv_group_add_obj(s_encGroup, b);
-#endif
-    return b;
-}
-
-/* ── note repeat ───────────────────────────────────────────────────────
- * A pad held plays again on every line of the rate picked (the sequencer
- * does it, on its clock: PatternSequencer::NoteRepeat). Eight big cells under
- * the pattern -- OFF and the seven rates -- a finger's width each; the
- * encoder turns through them from the moment the panel opens. The REP key
- * shows and hides it: shown is on at the rate picked, hidden is off and the
- * pattern gets its full height back. Off when the screen is left; the rate and
- * whether the panel was open are kept for the next visit. */
-constexpr int kRepeatCells = 8;
-const char* const kRepeatName[kRepeatCells] = {"OFF", "1/4", "1/8", "1/8", "1/16", "1/16", "1/32", "1/32"};
-const char* const kRepeatSub[kRepeatCells]  = {"REP", "", "", "TRIP", "", "TRIP", "", "TRIP"};
-lv_obj_t* s_repeatBar = nullptr;
-lv_obj_t* s_repeatCell[kRepeatCells] = {};
-lv_obj_t* s_repeatKey = nullptr;
-crosspad::NoteRepeat s_repeat = crosspad::NoteRepeat::Sixteenth;
-bool s_repeatShown = false;
-constexpr int32_t kGridH = 128, kGridHRepeat = 86;
-
-/// What the sequencer repeats at: the rate picked while the panel is open.
-crosspad::NoteRepeat repeat_live() { return s_repeatShown ? s_repeat : crosspad::NoteRepeat::Off; }
-
-void repeat_paint()
-{
-    for (int i = 0; i < kRepeatCells; ++i) {
-        lv_obj_t* c = s_repeatCell[i];
-        if (!c) continue;
-        const bool on = i == (int)s_repeat;
-        lv_obj_set_state(c, LV_STATE_CHECKED, on);
-        const lv_color_t ink = on ? kInk : (i == 0 ? kDim : kText);
-        lv_obj_set_style_bg_color(c, on ? (i == 0 ? lv_color_hex(0x3A4048) : kAccent) : kPanel, 0);
-        for (uint32_t k = 0; k < lv_obj_get_child_count(c); ++k)
-            lv_obj_set_style_text_color(lv_obj_get_child(c, (int32_t)k), i == 0 && on ? kText : ink, 0);
-    }
-}
-
-void repeat_set(int i)
-{
-    if (i < 0) i = 0;
-    if (i >= kRepeatCells) i = kRepeatCells - 1;
-    s_repeat = (crosspad::NoteRepeat)i;
-    if (auto* sq = seq()) sq->setNoteRepeat(repeat_live());
-    repeat_paint();
-}
-
-/// Shows or hides the panel; the REP key lights while it repeats.
-void repeat_show(bool shown)
-{
-    s_repeatShown = shown;
-    if (auto* sq = seq()) sq->setNoteRepeat(repeat_live());
-    if (s_repeatKey) {
-        lv_obj_set_state(s_repeatKey, LV_STATE_CHECKED, shown);
-        lv_obj_set_style_bg_color(s_repeatKey, kAccent, LV_STATE_CHECKED);
-        lv_obj_set_style_text_color(lv_obj_get_child(s_repeatKey, 0), shown ? kInk : kText, 0);
-    }
-    if (s_grid) lv_obj_set_height(s_grid, shown ? kGridHRepeat : kGridH);
-    if (!s_repeatBar) return;
-    if (shown) lv_obj_remove_flag(s_repeatBar, LV_OBJ_FLAG_HIDDEN);
-    else       lv_obj_add_flag(s_repeatBar, LV_OBJ_FLAG_HIDDEN);
-#ifdef SEQ_USE_ENCODER
-    if (!s_encGroup) return;
-    if (shown) {
-        /* Opened: the encoder turns the rate at once. */
-        lv_group_focus_obj(s_repeatBar);
-        lv_group_set_editing(s_encGroup, true);
-    } else if (lv_group_get_focused(s_encGroup) == s_repeatBar) {
-        lv_group_set_editing(s_encGroup, false);
-        if (s_repeatKey) lv_group_focus_obj(s_repeatKey);
-    }
-#endif
-}
-
-void repeat_key_cb(lv_event_t*) { repeat_show(!s_repeatShown); }
-
-/// A cell tapped: its rate -- or, tapped again while lit, off.
-void repeat_cell_cb(lv_event_t* e)
-{
-    const int i = (int)(intptr_t)lv_event_get_user_data(e);
-    repeat_set(i == (int)s_repeat ? 0 : i);
-}
-
-/// The encoder on the bar: a turn is the next rate or the one before, a click
-/// leaves the bar for the other keys (and back into it).
-void repeat_bar_cb(lv_event_t* e)
-{
-    const lv_event_code_t code = lv_event_get_code(e);
-    if (code == LV_EVENT_KEY) {
-        const uint32_t k = lv_event_get_key(e);
-        if (k == LV_KEY_RIGHT || k == LV_KEY_UP) repeat_set((int)s_repeat + 1);
-        else if (k == LV_KEY_LEFT || k == LV_KEY_DOWN) repeat_set((int)s_repeat - 1);
-        return;
-    }
-#ifdef SEQ_USE_ENCODER
-    if (code == LV_EVENT_CLICKED && s_encGroup && lv_group_get_editing(s_encGroup))
-        lv_group_set_editing(s_encGroup, false);
-#endif
-}
-
-lv_obj_t* make_repeat_bar(lv_obj_t* parent, int32_t w, int32_t h)
-{
-    s_repeatBar = lv_CreateEditableButton(parent);
-    lv_obj_set_size(s_repeatBar, w, h);
-    lv_obj_set_style_pad_all(s_repeatBar, 0, 0);
-    lv_obj_set_style_radius(s_repeatBar, 6, 0);
-    lv_obj_set_style_shadow_width(s_repeatBar, 0, 0);
-    lv_obj_set_style_bg_color(s_repeatBar, kGridBg, 0);
-    lv_obj_set_style_outline_color(s_repeatBar, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(s_repeatBar, 2, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_color(s_repeatBar, kAccent, LV_STATE_EDITED);
-    lv_obj_set_style_outline_width(s_repeatBar, 2, LV_STATE_EDITED);
-    lv_obj_remove_flag(s_repeatBar, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(s_repeatBar, repeat_bar_cb, LV_EVENT_KEY, nullptr);
-    lv_obj_add_event_cb(s_repeatBar, repeat_bar_cb, LV_EVENT_CLICKED, nullptr);
-    constexpr int32_t kGap = 3;
-    const int32_t cw = (w - kGap * (kRepeatCells + 1)) / kRepeatCells;
-    for (int i = 0; i < kRepeatCells; ++i) {
-        lv_obj_t* c = lv_obj_create(s_repeatBar);
-        lv_obj_remove_style_all(c);
-        lv_obj_set_pos(c, kGap + i * (cw + kGap), kGap);
-        lv_obj_set_size(c, cw, h - kGap * 2);
-        lv_obj_set_style_radius(c, 5, 0);
-        lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(c, lv_color_hex(0x2C3239), LV_STATE_PRESSED);
-        lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(c, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(c, repeat_cell_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
-        lv_obj_t* l = lv_label_create(c);
-        lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
-        lv_label_set_text(l, kRepeatName[i]);
-        lv_obj_align(l, LV_ALIGN_CENTER, 0, kRepeatSub[i][0] ? -6 : 0);
-        if (kRepeatSub[i][0]) {
-            lv_obj_t* sub = lv_label_create(c);
-            lv_obj_set_style_text_font(sub, &lv_font_montserrat_10, 0);
-            lv_label_set_text(sub, kRepeatSub[i]);
-            lv_obj_align(sub, LV_ALIGN_BOTTOM_MID, 0, -2);
-        }
-        s_repeatCell[i] = c;
-    }
-#ifdef SEQ_USE_ENCODER
-    if (s_encGroup) lv_group_add_obj(s_encGroup, s_repeatBar);
-#endif
-    repeat_paint();
-    return s_repeatBar;
-}
-
 lv_obj_t* make_row(lv_obj_t* parent, int32_t h)
 {
     lv_obj_t* r = lv_obj_create(parent);
@@ -1906,73 +985,104 @@ lv_obj_t* make_row(lv_obj_t* parent, int32_t h)
     return r;
 }
 
-/// Tempo: focus it, press to edit, turn a BPM at a time, press again to
-/// leave. A button that shows the whole number, not a spinbox: the spinbox is
-/// a text area that scrolls to its cursor, and in edit mode it showed only the
-/// last digit. A tap puts it in edit mode too, for the encoder to turn.
-lv_obj_t* make_bpm(lv_obj_t* parent)
+// ── the scene window ───────────────────────────────────────────────────────
+
+/* Everything the screen had before concept D that the green row has no key
+ * for: which scene, x2 and /2, held ERASE, CLEAR, what the pads play, SYNC,
+ * 16 LEVELS, the count-in, BOUNCE, and the way to Arrange and back. A panel
+ * over the screen, with its own encoder group; a window opened from it (SRC,
+ * BOUNCE) closes it first, so there is one group to go back to. */
+
+/// Only what changed, every tick while the window is up.
+void sync_ui()
 {
-    lv_obj_t* b = lv_CreateEditableButton(parent);
-    lv_obj_set_size(b, 44, 22);
-    lv_obj_set_style_pad_all(b, 0, 0);
-    lv_obj_set_style_radius(b, 6, 0);
-    lv_obj_set_style_shadow_width(b, 0, 0);
-    lv_obj_set_style_bg_color(b, kPanel, 0);
-    lv_obj_set_style_bg_color(b, kAccent, LV_STATE_EDITED);
-    /* On the button: only it is ever EDITED; the label takes the colour. */
-    lv_obj_set_style_text_color(b, kText, 0);
-    lv_obj_set_style_text_color(b, kInk, LV_STATE_EDITED);
-    lv_obj_set_style_outline_color(b, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
-    lv_obj_t* l = lv_label_create(b);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
-    lv_obj_add_flag(l, LV_OBJ_FLAG_EVENT_BUBBLE);
-    lv_obj_center(l);
-    lv_obj_add_event_cb(b, bpm_cb, LV_EVENT_KEY, nullptr);
-    lv_obj_add_event_cb(b, bpm_cb, LV_EVENT_CLICKED, nullptr);
-    lv_obj_add_event_cb(b, bpm_cb, LV_EVENT_FOCUSED, nullptr);
-    lv_obj_add_event_cb(b, bpm_cb, LV_EVENT_DEFOCUSED, nullptr);
-#ifdef SEQ_USE_ENCODER
-    if (s_encGroup) lv_group_add_obj(s_encGroup, b);
-#endif
-    return b;
+    if (s_clearArmed && lv_tick_elaps(s_clearArmedAt) > kClearArmMs) s_clearArmed = false;
+    auto* sq = seq();
+    if (!sq || !s_sceneWin) return;
+
+    char buf[24];
+    if (in_track()) {
+        /* Which block of the track: the bar it starts on. */
+        const auto* se = songs();
+        const int32_t at = se ? se->seqEditBar() : -1;
+        const uint32_t bar = at >= 0 ? (uint32_t)at : crosspad::arrangeFocus().bar;
+        std::snprintf(buf, sizeof(buf), "T%u B%u", (unsigned)(crosspad::arrangeFocus().track + 1), (unsigned)(bar + 1));
+    } else if (sq->getPendingScene() != sq->getActiveScene()) {
+        std::snprintf(buf, sizeof(buf), "Seq %u>%u", (unsigned)(sq->getActiveScene() + 1),
+                      (unsigned)(sq->getPendingScene() + 1));
+    } else {
+        std::snprintf(buf, sizeof(buf), "Seq %u/%u", (unsigned)(sq->getActiveScene() + 1),
+                      (unsigned)sq->getSceneCount());
+    }
+    set_text(s_sceneName, buf);
+    const lv_color_t ink = in_track() ? track_ink()
+                         : (sq->getPendingScene() != sq->getActiveScene() ? kAmber : kText);
+    if (s_sceneName && !lv_color_eq(lv_obj_get_style_text_color(s_sceneName, LV_PART_MAIN), ink)) {
+        lv_obj_set_style_text_color(s_sceneName, ink, 0);
+    }
+
+    if (s_clearBtn) {
+        paint(s_clearBtn, s_clearArmed ? kRec : kPanel, s_clearArmed);
+        set_text(lv_obj_get_child(s_clearBtn, 0), s_clearArmed ? "SURE?" : "CLEAR");
+    }
+    if (!sq->isErasing()) paint(s_eraseBtn, kPanel, false);
+    const uint8_t pre = crosspad::transportCountInBars();
+    if (s_preBtn) {
+        paint(s_preBtn, pre ? kAmber : kPanel, pre != 0);
+        std::snprintf(buf, sizeof(buf), pre ? "PRE %u" : "PRE", (unsigned)pre);
+        set_text(lv_obj_get_child(s_preBtn, 0), buf);
+    }
+    if (auto* se = songs()) {
+        bool sync = false;
+        {
+            std::lock_guard<std::recursive_mutex> l(se->songMutex());
+            sync = se->song().syncSeq;
+        }
+        paint(s_syncBtn, sync ? kAccent : kPanel, sync);
+    }
+    src_sync();
 }
 
-} // namespace
-
-/* ── scene window ───────────────────────────────────────────────────────────
- *
- * What the design's two rows had no room for. The tempo is here rather than
- * on the screen because the transport bar shows it and nothing else can edit
- * it yet -- leaving it out of both would have meant a board whose tempo
- * cannot be changed at all. ADD and DEL make and unmake scenes; SRC and SYNC
- * are this sequencer's own and belong to no design row. */
-
-void scene_menu_close()
+/// A change the editor shows too: the scene, its length, its notes.
+void changed()
 {
-    if (!s_sceneMenu) return;
-#ifdef SEQ_USE_ENCODER
-    if (indev_encoderTop && s_encGroup) lv_indev_set_group(indev_encoderTop, s_encGroup);
+    sync_ui();
+    editor_refresh();
+}
+
+void scene_window_close()
+{
+    if (!s_sceneWin) return;
+    encoder_home();
     lv_group_delete_deferred(s_sceneGroup);   // the click that closed it is still being read
     s_sceneGroup = nullptr;
-#endif
-    lv_obj_delete_async(s_sceneMenu);
-    s_sceneMenu = nullptr;
-    s_bpm = nullptr;
-    s_srcBtn = s_srcLabel = nullptr;
-    s_syncBtn = s_levelsBtn = s_preBtn = nullptr;
+    lv_obj_delete_async(s_sceneWin);
+    s_sceneWin = s_sceneName = nullptr;
+    for (auto& k : s_sceneKeys) k = nullptr;
+    s_syncBtn = s_levelsBtn = s_clearBtn = s_preBtn = s_eraseBtn = s_srcLabel = nullptr;
+    /* Erase never outlives the key holding it. */
+    if (auto* sq = seq()) sq->setErasing(false);
+}
+
+void scene_close_cb(lv_event_t*) { scene_window_close(); }
+
+/// PRE: no count-in, one bar, two.
+void pre_cb(lv_event_t*)
+{
+    crosspad::transportSetCountInBars((uint8_t)((crosspad::transportCountInBars() + 1) % 3));
     sync_ui();
 }
 
-void scene_menu_close_cb(lv_event_t*) { scene_menu_close(); }
+void src_open_cb(lv_event_t*)    { scene_window_close(); src_cb(nullptr); }
+void bounce_open_cb(lv_event_t*) { scene_window_close(); bounce_cb(nullptr); }
+void track_bounce_open_cb(lv_event_t* e) { scene_window_close(); track_bounce_cb(e); }
 
-/// A row of the scene window, in its group rather than the screen's.
-lv_obj_t* scene_menu_button(lv_obj_t* parent, int32_t w, const char* text, lv_event_cb_t cb)
+lv_obj_t* scene_button(lv_obj_t* parent, int32_t w, const char* text, lv_event_cb_t cb)
 {
     lv_obj_t* b = lv_button_create(parent);
     lv_obj_set_size(b, w, 28);
     lv_obj_set_style_pad_all(b, 0, 0);
-    lv_obj_set_style_radius(b, 4, 0);
+    lv_obj_set_style_radius(b, 6, 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_set_style_bg_color(b, kPanel, 0);
     lv_obj_set_style_bg_color(b, lv_color_hex(0x2C3239), LV_STATE_PRESSED);
@@ -1984,77 +1094,217 @@ lv_obj_t* scene_menu_button(lv_obj_t* parent, int32_t w, const char* text, lv_ev
     lv_obj_set_style_text_color(l, kText, 0);
     lv_label_set_text(l, text);
     lv_obj_center(l);
-#ifdef SEQ_USE_ENCODER
     if (s_sceneGroup) lv_group_add_obj(s_sceneGroup, b);
-#endif
     return b;
 }
 
-void scene_menu_cb(lv_event_t*)
+void scene_window_build()
 {
-    if (!seq() || s_sceneMenu) return;
+    s_sceneWin = lv_obj_create(s_root);
+    lv_obj_remove_style_all(s_sceneWin);
+    lv_obj_set_size(s_sceneWin, 320, 240);
+    lv_obj_set_pos(s_sceneWin, 0, 0);
+    lv_obj_set_style_bg_color(s_sceneWin, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_sceneWin, LV_OPA_60, 0);
+    lv_obj_add_flag(s_sceneWin, LV_OBJ_FLAG_CLICKABLE);   // a tap beside the panel lands nowhere
+    lv_obj_remove_flag(s_sceneWin, LV_OBJ_FLAG_SCROLLABLE);
 
-    s_sceneMenu = lv_obj_create(s_root);
-    lv_obj_remove_style_all(s_sceneMenu);
-    lv_obj_set_size(s_sceneMenu, LV_PCT(100), LV_PCT(100));
-    lv_obj_add_flag(s_sceneMenu, LV_OBJ_FLAG_FLOATING);
-    lv_obj_set_style_bg_color(s_sceneMenu, kBg, 0);
-    lv_obj_set_style_bg_opa(s_sceneMenu, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(s_sceneMenu, 8, 0);
-    lv_obj_set_style_pad_row(s_sceneMenu, 5, 0);
-    lv_obj_set_flex_flow(s_sceneMenu, LV_FLEX_FLOW_COLUMN);
-    lv_obj_remove_flag(s_sceneMenu, LV_OBJ_FLAG_SCROLLABLE);
-#ifdef SEQ_USE_ENCODER
     s_sceneGroup = lv_group_create();
-    if (indev_encoderTop) lv_indev_set_group(indev_encoderTop, s_sceneGroup);
-#endif
+    if (lv_indev_t* enc = encoder()) lv_indev_set_group(enc, s_sceneGroup);
 
-    lv_obj_t* title = lv_label_create(s_sceneMenu);
-    lv_obj_set_style_text_color(title, kText, 0);
-    lv_label_set_text(title, "SCENE");
+    lv_obj_t* p = lv_obj_create(s_sceneWin);
+    lv_obj_remove_style_all(p);
+    lv_obj_set_size(p, 304, 228);
+    lv_obj_center(p);
+    lv_obj_set_style_bg_color(p, kBg, 0);
+    lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(p, 8, 0);
+    lv_obj_set_style_border_color(p, lv_color_hex(0x3A4048), 0);
+    lv_obj_set_style_border_width(p, 1, 0);
+    lv_obj_set_style_pad_all(p, 7, 0);
+    lv_obj_set_style_pad_row(p, 5, 0);
+    lv_obj_set_flex_flow(p, LV_FLEX_FLOW_COLUMN);
+    lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Tempo first: it is the one thing here that no other screen can set. */
-    lv_obj_t* tempo = make_row(s_sceneMenu, 30);
-    lv_obj_t* tag = lv_label_create(tempo);
-    lv_obj_set_style_text_font(tag, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(tag, kDim, 0);
-    lv_label_set_text(tag, "BPM");
-    s_bpm = make_bpm(tempo);
-#ifdef SEQ_USE_ENCODER
-    if (s_sceneGroup && s_bpm) lv_group_add_obj(s_sceneGroup, s_bpm);
-#endif
+    lv_obj_t* head = make_row(p, 20);
+    lv_obj_t* title = lv_label_create(head);
+    lv_obj_set_style_text_color(title, kDim, 0);
+    lv_obj_set_flex_grow(title, 1);
+    lv_label_set_text(title, in_track() ? "TRACK" : "SCENE");
+    lv_obj_t* done = scene_button(head, 56, LV_SYMBOL_OK " Done", scene_close_cb);
+    lv_obj_set_height(done, 20);
+    lv_obj_set_style_bg_color(done, kAccent, 0);
+    lv_obj_set_style_text_color(lv_obj_get_child(done, 0), kInk, 0);
 
-    lv_obj_t* scenes = make_row(s_sceneMenu, 28);
-    scene_menu_button(scenes, 68, LV_SYMBOL_PLUS "  ADD", scene_add_cb);
-    scene_menu_button(scenes, 68, LV_SYMBOL_MINUS "  DEL", scene_del_cb);
-    /* The count-in lives here since the soft keys became the track view's. */
-    s_preBtn = scene_menu_button(scenes, 68, "PRE", pre_cb);
+    /* Which scene: the one before, its name, the one after, one more, one less.
+     * A track's scene is its block's, so none of it applies there. */
+    lv_obj_t* r1 = make_row(p, 28);
+    s_sceneKeys[0] = scene_button(r1, 32, LV_SYMBOL_LEFT, scene_prev_cb);
+    s_sceneName = lv_label_create(r1);
+    lv_obj_set_width(s_sceneName, 80);
+    lv_obj_set_style_text_font(s_sceneName, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_align(s_sceneName, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(s_sceneName, "");
+    s_sceneKeys[1] = scene_button(r1, 32, LV_SYMBOL_RIGHT, scene_next_cb);
+    s_sceneKeys[2] = scene_button(r1, 64, LV_SYMBOL_PLUS " ADD", scene_add_cb);
+    s_sceneKeys[3] = scene_button(r1, 64, LV_SYMBOL_MINUS " DEL", scene_del_cb);
+    if (in_track()) {
+        for (lv_obj_t* k : s_sceneKeys) {
+            lv_obj_add_state(k, LV_STATE_DISABLED);
+            lv_obj_set_style_opa(k, LV_OPA_40, 0);
+        }
+    }
 
-    lv_obj_t* srcs = make_row(s_sceneMenu, 28);
-    s_srcBtn = scene_menu_button(srcs, 68, "KIT", src_cb);
-    s_srcLabel = lv_obj_get_child(s_srcBtn, 0);
-    s_syncBtn = scene_menu_button(srcs, 68, "SYNC", sync_cb);
-    s_levelsBtn = scene_menu_button(srcs, 104, "16 LEVELS", levels_cb);
-    src_sync();
+    lv_obj_t* r2 = make_row(p, 28);
+    scene_button(r2, 69, "x2", double_cb);
+    scene_button(r2, 69, "/2", halve_cb);
+    s_eraseBtn = scene_button(r2, 69, "ERASE", nullptr);
+    lv_obj_add_event_cb(s_eraseBtn, erase_cb, LV_EVENT_PRESSED, nullptr);
+    lv_obj_add_event_cb(s_eraseBtn, erase_cb, LV_EVENT_RELEASED, nullptr);
+    lv_obj_add_event_cb(s_eraseBtn, erase_cb, LV_EVENT_PRESS_LOST, nullptr);
+    s_clearBtn = scene_button(r2, 69, "CLEAR", clear_cb);
 
-    scene_menu_button(s_sceneMenu, 120, LV_SYMBOL_OK "  Done", scene_menu_close_cb);
+    lv_obj_t* r3 = make_row(p, 28);
+    lv_obj_t* src = scene_button(r3, 84, "KIT", src_open_cb);
+    s_srcLabel = lv_obj_get_child(src, 0);
+    s_syncBtn = scene_button(r3, 68, "SYNC", sync_cb);
+    s_levelsBtn = scene_button(r3, 128, "16 LEVELS", levels_cb);
+
+    lv_obj_t* r4 = make_row(p, 28);
+    scene_button(r4, 69, LV_SYMBOL_LEFT " ARR", arr_back_cb);
+    lv_obj_t* edit = scene_button(r4, 69, "EDIT " LV_SYMBOL_RIGHT, edit_src_cb);
+    /* Lime: the key that leads somewhere new -- the sound the notes play through. */
+    lv_obj_set_style_bg_color(edit, kAccent, 0);
+    lv_obj_set_style_text_color(lv_obj_get_child(edit, 0), kInk, 0);
+    scene_button(r4, 69, "BOUNCE", in_track() ? track_bounce_open_cb : bounce_open_cb);
+    s_preBtn = scene_button(r4, 69, "PRE", pre_cb);
+
+    lv_obj_t* hint = lv_label_create(p);
+    lv_obj_set_width(hint, LV_PCT(100));
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(hint, kDim, 0);
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(hint, "Hold ERASE and hit pads to empty their lanes. CLEAR asks twice.");
 
     sync_ui();
-#ifdef SEQ_USE_ENCODER
-    if (s_sceneGroup && s_bpm) lv_group_focus_obj(s_bpm);
-#endif
+    lv_group_focus_obj(in_track() ? s_eraseBtn : s_sceneKeys[1]);
 }
+
+}  // namespace
+
+crosspad::SequencerController* seq()
+{
+    return crosspad::getPlatformServices().sequencer;
+}
+
+crosspad::ISongEngine* songs() { return crosspad::getPlatformServices().songEngine; }
+
+bool running()
+{
+    auto* sq = seq();
+    return sq && sq->getState() == crosspad::SequencerState::Running;
+}
+
+/* ── an Arrange track's seq: is this screen one, and in what colour ───────
+ * Opened from Arrange, this screen is one track of a song; opened on its own
+ * it is the groove sequencer it has always been. */
+bool in_track()
+{
+    const crosspad::ArrangeFocus& f = crosspad::arrangeFocus();
+    return f.held() && f.seq;
+}
+
+lv_color_t track_ink()
+{
+    return crosspad::arrangeFocus().source == crosspad::SeqSource::Pitch
+        ? lv_color_hex(0xA77BF0)      // Pitch Play's purple
+        : kAmber;                     // the Sampler's amber
+}
+
+bool tempo_from_host() { return s_tempoFromHost.load(std::memory_order_relaxed); }
+
+bool src_is_instrument() { return s_src == Src::Inst; }
+
+/// The kit's sample on the pad, without folder or extension, in the ASCII
+/// the 8 px font draws; a note name for an instrument; else "Pad N".
+void lane_name(uint8_t pad, char* buf, size_t n)
+{
+    if (!n) return;
+    std::snprintf(buf, n, "Pad %u", (unsigned)pad + 1);
+    if (pad >= kSeqPads) return;
+    if (s_src == Src::Inst) {
+        note_name(s_ps.padMidiMap[pad], buf, n);
+        return;
+    }
+    crosspad::IKitManager* km = crosspad::getKitManager();
+    const crosspad::KitInfo* k = km ? km->getCurrentKit() : nullptr;
+    if (!k || !k->pads.allocated()) return;
+    if (k->engine == crosspad::KitEngine::Pitched) {
+        if (k->instrument.padNotesSet) note_name(k->instrument.padNotes[pad], buf, n);
+        return;
+    }
+    const crosspad::Pad& p = k->pads[pad];
+    if (p.samples.empty() || p.samples[0].sample.empty()) return;
+    const std::string& s = p.samples[0].sample;
+    size_t from = s.find_last_of("/\\");
+    from = from == std::string::npos ? 0 : from + 1;
+    size_t to = s.find_last_of('.');
+    if (to == std::string::npos || to < from) to = s.size();
+    size_t o = 0;
+    for (size_t i = from; i < to && o + 1 < n; ++i) {
+        const unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) buf[o++] = c >= 0x20 ? (char)c : '_';
+        else if (c >= 0xC0) buf[o++] = '_';     // one mark per non-ASCII letter
+    }
+    if (!o) return;
+    buf[o] = 0;
+}
+
+void scene_window_open()
+{
+    if (!s_root || s_sceneWin || s_srcBox || s_bounceBox || !seq()) return;
+    scene_window_build();
+}
+
+bool scene_window_shown() { return s_sceneWin != nullptr; }
+
+lv_group_t* main_group() { return s_encGroup; }
+
+lv_indev_t* encoder() { return crosspad_gui::getGuiPlatform().getNavigationEncoder(); }
+
+}  // namespace seqapp
+
+using namespace seqapp;
+
+namespace {
+
+void tick_cb(lv_timer_t*)
+{
+    /* What changed in the scene goes back to the block it is. */
+    if (in_track()) {
+        if (auto* se = songs()) se->syncSeqEdit();
+    }
+    if (s_bouncing) bounce_progress();
+    src_poll();
+    sync_ui();
+    editor_tick();
+}
+
+}  // namespace
 
 lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
 {
-    /* Before anything is built: the keys and the name depend on it. */
+    /* Before anything is built: the scene tag and the window depend on it. */
     adopt_song_track();
 
-#ifdef SEQ_USE_ENCODER
-    if (indev_encoderTop) s_prevEncGroup = lv_indev_get_group(indev_encoderTop);
-    if (!s_encGroup) s_encGroup = lv_group_create();
-    if (indev_encoderTop) lv_indev_set_group(indev_encoderTop, s_encGroup);
-#endif
+    /* The screen has its own transport row: the shared one goes while it is
+     * up, and the app container grows to the whole 320 x 240. */
+    crosspad_gui::transportbar_set_hidden(true);
+
+    if (lv_indev_t* enc = encoder()) {
+        s_encGroup = lv_group_create();
+        lv_indev_set_group(enc, s_encGroup);
+    }
 
     s_root = lv_obj_create(parent);
     lv_obj_set_size(s_root, LV_PCT(100), LV_PCT(100));
@@ -2064,53 +1314,9 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
     lv_obj_set_style_pad_all(s_root, 0, 0);
     lv_obj_remove_flag(s_root, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Absolute positions, not the flex column this screen had: the design
-     * fixes every row to a screen y and its two gaps are not equal -- 5 above
-     * the grid, 6 below it -- which one pad_row cannot express. SEQ_Y turns a
-     * screen y into a root y: the root fills the app container, which begins
-     * under the transport bar -- 40 px since it grew from the design's 30, so
-     * the rows above the grid sit 10 px lower than the design's and the grid
-     * is 10 px shorter: placed at the design's y the top row was 5 px under
-     * the bar. */
-#define SEQ_Y(v) ((v) - TRANSPORT_BAR_HEIGHT)
-    auto place = [](lv_obj_t* o, int32_t x, int32_t y) { if (o) lv_obj_set_pos(o, x, y); return o; };
-
-    /* ── context row: which scene, how long, how snapped ──────────────────
-     * No back button and no tempo field: back is the power button's click
-     * everywhere, and the tempo is in the transport bar (edited in the scene
-     * window behind the name). */
-    place(make_button(s_root, 20, 22, LV_SYMBOL_LEFT, scene_prev_cb), 6, SEQ_Y(45));
-
-    s_sceneBtn = make_button(s_root, 56, 22, "Seq 1/1", scene_menu_cb);
-    place(s_sceneBtn, 26, SEQ_Y(45));
-    s_sceneLabel = lv_obj_get_child(s_sceneBtn, 0);
-    /* The design sets the name in montserrat 12, which this firmware does not
-     * build; 14 is the next one up and 56 px holds "Seq 1/1" in it. Flat,
-     * because the design draws the name on the background and not as a key --
-     * it only has to look like a button once the encoder reaches it. */
-    lv_obj_set_style_text_font(s_sceneLabel, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_bg_opa(s_sceneBtn, LV_OPA_TRANSP, 0);
-
-    place(make_button(s_root, 20, 22, LV_SYMBOL_RIGHT, scene_next_cb), 82, SEQ_Y(45));
-    place(make_button(s_root, 22, 22, LV_SYMBOL_MINUS, len_dn_cb), 108, SEQ_Y(45));
-    place(make_button(s_root, 22, 22, LV_SYMBOL_PLUS,  len_up_cb), 134, SEQ_Y(45));
-
-    lv_obj_t* barsBtn = make_button(s_root, 30, 22, "4b", bars_cb);
-    place(barsBtn, 162, SEQ_Y(45));
-    s_barsLabel = lv_obj_get_child(barsBtn, 0);
-
-    s_quantBtn = make_button(s_root, 36, 22, "1/16", quant_cb);
-    place(s_quantBtn, 196, SEQ_Y(45));
-    s_quantLabel = lv_obj_get_child(s_quantBtn, 0);
-
-    /* 78 px, so the amount is on the key rather than hidden behind it: a feel
-     * you cannot see the value of is one you cannot put back. */
-    s_swingBtn = make_button(s_root, 78, 22, "SWING", swing_cb);
-    place(s_swingBtn, 236, SEQ_Y(45));
-
     if (!s_tempoSub) {
-        /* Event-bus task: only remember who drives the tempo; sync_ui() on
-         * the LVGL timer shows it. */
+        /* Event-bus task: only remember who drives the tempo; the LVGL timer
+         * shows it. */
         s_tempoSub = crosspad::getEventBus().subscribe(crosspad::EventType::TempoChanged,
             [](const void* data, crosspad::EventType, void*) {
                 const auto* d = static_cast<const crosspad::TempoChangedData*>(data);
@@ -2119,121 +1325,38 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
             }, nullptr);
     }
 
-    /* ── the pattern ──────────────────────────────────────────────────────
-     * Still drawn into the layer, not built from cells. The design lays out
-     * 12 rows x 16 boxes plus 17 line objects; this keeps 16 lanes -- all the
-     * pads, not twelve of them -- in the pad's own colour with the velocity
-     * as its opacity, which the mockup has no way to show, and costs no
-     * objects at all. On this board that is the difference between a screen
-     * and an out-of-memory: 209 LVGL objects is tens of kB of the PSRAM the
-     * UI lives in. */
-    s_grid = lv_obj_create(s_root);
-    lv_obj_remove_style_all(s_grid);
-    place(s_grid, 6, SEQ_Y(72));
-    lv_obj_set_size(s_grid, 308, s_repeatShown ? kGridHRepeat : kGridH);
-    lv_obj_set_style_bg_color(s_grid, kGridBg, 0);
-    lv_obj_set_style_bg_opa(s_grid, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(s_grid, 4, 0);
-    lv_obj_set_style_pad_all(s_grid, 3, 0);
-    lv_obj_remove_flag(s_grid, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(s_grid, grid_draw_cb, LV_EVENT_DRAW_MAIN_END, nullptr);
-
-    /* Note repeat, under the pattern, as big as the space allows, while REP
-     * has it open. */
-    place(make_repeat_bar(s_root, 308, 41), 6, SEQ_Y(161));
-
-    /* ── soft keys ──────────────────────────────────────────────────────
-     * One row, the same whether this screen was opened on its own or as an
-     * Arrange track's seq (the design's seq view): the way to the arrangement,
-     * the way into the sound the notes play through, x2, /2, BOUNCE, ERASE and
-     * CLEAR. On its own, ARR opens Arrange and BOUNCE puts the scene into the
-     * open song; as a track, BOUNCE is asked over the arrangement it changes.
-     * The click is the transport bar's key, the count-in is in the scene
-     * window behind the name.
-     *
-     * Chosen here, not switched later, because an app is built on every start
-     * -- so what Arrange handed over is known by the time this runs. */
-    s_arrBtn = make_button(s_root, 40, 28, LV_SYMBOL_LEFT " ARR", arr_back_cb);
-    place(s_arrBtn, 6, SEQ_Y(206));
-    s_editBtn = make_button(s_root, 44, 28, "EDIT " LV_SYMBOL_RIGHT, edit_src_cb);
-    place(s_editBtn, 48, SEQ_Y(206));
-    /* Lime: of the keys this is the one that leads somewhere new -- the sound
-     * the notes play through. */
-    lv_obj_set_style_bg_color(s_editBtn, kAccent, 0);
-    lv_obj_set_style_text_color(lv_obj_get_child(s_editBtn, 0), kInk, 0);
-    s_repeatKey = make_button(s_root, 32, 28, "REP", repeat_key_cb);
-    place(s_repeatKey, 94, SEQ_Y(206));
-    place(make_button(s_root, 26, 28, "x2", double_cb), 128, SEQ_Y(206));
-    place(make_button(s_root, 26, 28, "/2", halve_cb), 156, SEQ_Y(206));
-    place(make_button(s_root, 50, 28, "BOUNCE", in_track() ? track_bounce_cb : bounce_cb), 184, SEQ_Y(206));
-    s_eraseBtn = make_button(s_root, 40, 28, "ERASE", nullptr);
-    place(s_eraseBtn, 236, SEQ_Y(206));
-    s_clearBtn = make_button(s_root, 36, 28, "CLEAR", clear_cb);
-    place(s_clearBtn, 278, SEQ_Y(206));
-    lv_obj_add_event_cb(s_eraseBtn, erase_cb, LV_EVENT_PRESSED, nullptr);
-    lv_obj_add_event_cb(s_eraseBtn, erase_cb, LV_EVENT_RELEASED, nullptr);
-    lv_obj_add_event_cb(s_eraseBtn, erase_cb, LV_EVENT_PRESS_LOST, nullptr);
-#undef SEQ_Y
-    repeat_show(s_repeatShown);
-
-
     /* A track that plays through Pitch Play plays its instrument, not the
      * kit. Pitch Play publishes which one (InstrumentPlayState), so there is
      * nothing to ask the player here: the track said PITCH on Arrange's
      * "plays with" card and this is what that means. With no instrument
-     * chosen yet the source stays the kit and the lime EDIT key is where one
-     * is picked -- which is what that key is for. */
+     * chosen yet the source stays the kit and EDIT in the scene window is
+     * where one is picked. */
     if (in_track() && crosspad::arrangeFocus().source == crosspad::SeqSource::Pitch &&
         s_src == Src::Kit) {
         const crosspad::InstrumentPlayState& ps = crosspad::instrumentPlayState();
         if (!ps.instrumentPath.empty()) src_to_inst(ps.instrumentPath, ps.instrumentName);
     }
-
     seq_rebuild_pads();
-    sync_ui();
-    s_drawn = pattern_shape();
-    s_headX = -1;
 
-#ifdef SEQ_USE_ENCODER
-    /* An open note repeat panel has the encoder (repeat_show() put it there);
-     * otherwise the scene is first. */
-    if (s_encGroup && s_sceneBtn && !s_repeatShown) {
-        lv_group_focus_obj(s_sceneBtn);
-    }
-#endif
+    editor_create(s_root);
 
     s_timer = lv_timer_create(tick_cb, kTickMs, nullptr);
 
     if (app) {
         app->setOnShow([](lv_obj_t*) {
-            /* PLAY, REC and DUB in the top bar mean this pattern while this
-             * screen is up. Without it the claim stayed with whatever took it
-             * last -- the Arranger's song, which cannot record -- and REC and
-             * DUB were greyed out here, so the screen that records was the one
-             * screen that could not. */
-            /* Opened from an Arrange track it is one block of it, looped on
+            /* PLAY, REC and DUB mean this pattern while this screen is up.
+             * Opened from an Arrange track it is one block of it, looped on
              * its own here; recording against the song is Arrange's REC. */
             open_track_block();
-            crosspad::transportClaim(crosspad::sequencerTransport());
-            if (auto* sq = seq()) sq->setNoteRepeat(repeat_live());
+            /* CLIP EDIT on a song that plays: the song plays on, an edit
+             * here heard in it, and PLAY / STOP stay the song's -- as Pitch
+             * Play hands it over. Stopped, PLAY loops the block here. */
+            auto* se = songs();
+            if (!(in_track() && se && se->playing()))
+                crosspad::transportClaim(crosspad::sequencerTransport());
+            editor_refresh();
             if (s_timer) lv_timer_resume(s_timer);
-#ifdef SEQ_USE_ENCODER
-            if (indev_encoderTop && s_encGroup) lv_indev_set_group(indev_encoderTop, s_encGroup);
-#endif
-        });
-        app->setOnHide([](lv_obj_t*) {
-            if (s_timer) lv_timer_pause(s_timer);
-            /* Erase must never outlive the button holding it, nor note repeat
-             * the screen that shows it. */
-            if (auto* sq = seq()) {
-                sq->setErasing(false);
-                sq->setNoteRepeat(crosspad::NoteRepeat::Off);
-            }
-            /* The block's last changes, whichever way the screen is left. */
-            if (auto* se = songs()) se->closeSeqEdit();
-#ifdef SEQ_USE_ENCODER
-            if (indev_encoderTop && s_prevEncGroup) lv_indev_restore_group(indev_encoderTop, s_prevEncGroup);
-#endif
+            encoder_home();
         });
     }
 
@@ -2254,9 +1377,7 @@ void Sequencer_destroy(lv_obj_t* root)
         sq->setErasing(false);
         sq->setNoteRepeat(crosspad::NoteRepeat::Off);
     }
-    s_repeatBar = nullptr;
-    s_repeatKey = nullptr;
-    for (auto& c : s_repeatCell) c = nullptr;
+    editor_destroy();
 
     /* The pads go back to the kit's. The engine too -- unless a bounce is
      * still capturing them, which it does on its own after the screen is
@@ -2274,38 +1395,21 @@ void Sequencer_destroy(lv_obj_t* root)
     s_srcNote.clear();
     s_srcListing = false;
 
-#ifdef SEQ_USE_ENCODER
-    if (s_srcGroup) { lv_group_delete(s_srcGroup); s_srcGroup = nullptr; }
-    if (s_bounceGroup) { lv_group_delete(s_bounceGroup); s_bounceGroup = nullptr; }
-    if (s_swingGroup) { lv_group_delete(s_swingGroup); s_swingGroup = nullptr; }
-#endif
-    s_bounceBox = s_bounceText = s_bounceBar = s_bounceBtn = nullptr;
-    s_swingBox = s_swingText = s_swingVal = s_swingBtn = nullptr;
-    s_sceneMenu = s_sceneBtn = nullptr;
-#ifdef SEQ_USE_ENCODER
-    s_sceneGroup = nullptr;   // died with the tree, like the swing window's
-#endif
-    s_srcBox = s_srcList = s_srcNoteLbl = s_srcOctLbl = s_srcBtn = s_srcLabel = nullptr;
-    s_srcChordLbl = nullptr;
-    s_srcClose = nullptr;
-    for (auto& c : s_swingChip) c = nullptr;
-    s_bouncing = false;
-    s_root = s_grid = s_bpm = s_syncBtn = s_levelsBtn = s_clearBtn = s_preBtn = s_barsLabel = nullptr;
-    s_clearArmed = false;
-    s_quantBtn = s_quantLabel = s_sceneLabel = s_eraseBtn = nullptr;
-    s_arrBtn = s_editBtn = nullptr;
-    s_recBtn = s_dubBtn = s_playBtn = s_stopBtn = nullptr;
-
-#ifdef SEQ_USE_ENCODER
-    // Hand navigation back before the group dies, or the launcher comes back
-    // unnavigable and only a reboot fixes it.
-    if (indev_encoderTop && s_prevEncGroup) lv_indev_restore_group(indev_encoderTop, s_prevEncGroup);
-    if (s_encGroup) {
-        lv_group_delete(s_encGroup);
-        s_encGroup = nullptr;
+    /* The windows died with the tree; their groups go after this event. */
+    for (lv_group_t** g : {&s_srcGroup, &s_bounceGroup, &s_sceneGroup, &s_encGroup}) {
+        if (*g) lv_group_delete_deferred(*g);
+        *g = nullptr;
     }
-    s_prevEncGroup = nullptr;
-#endif
+    s_bounceBox = s_bounceText = s_bounceBar = s_bounceBtn = nullptr;
+    s_bouncing = false;
+    s_srcBox = s_srcList = s_srcNoteLbl = s_srcOctLbl = s_srcChordLbl = s_srcClose = s_srcLabel = nullptr;
+    s_sceneWin = s_sceneName = nullptr;
+    for (auto& k : s_sceneKeys) k = nullptr;
+    s_syncBtn = s_levelsBtn = s_clearBtn = s_preBtn = s_eraseBtn = nullptr;
+    s_clearArmed = false;
+    s_root = nullptr;
+
+    crosspad_gui::transportbar_set_hidden(false);
 
     if (root) lv_obj_delete_async(root);
 }
