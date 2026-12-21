@@ -1102,7 +1102,7 @@ void scene_window_build()
 {
     s_sceneWin = lv_obj_create(s_root);
     lv_obj_remove_style_all(s_sceneWin);
-    lv_obj_set_size(s_sceneWin, 320, 240);
+    lv_obj_set_size(s_sceneWin, LV_PCT(100), LV_PCT(100));
     lv_obj_set_pos(s_sceneWin, 0, 0);
     lv_obj_set_style_bg_color(s_sceneWin, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(s_sceneWin, LV_OPA_60, 0);
