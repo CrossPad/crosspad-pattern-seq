@@ -79,3 +79,19 @@ target_include_directories(seq_hold_test PRIVATE
 target_compile_options(seq_hold_test PRIVATE -Wall -Wextra -O1)
 target_link_libraries(seq_hold_test PRIVATE seq_test_core seq_test_lvgl)
 add_test(NAME seq_hold_test COMMAND seq_hold_test)
+
+# seq_step_grid_test: STEP's sixteen keys at each GRID value -- a note on any
+# step is selected, framed, nudged and changed in velocity.
+add_executable(seq_step_grid_test
+    test_step_grid.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/seq_editor.cpp
+    ${CROSSPAD_GUI_DIR}/src/design/cp_font_body_8.c
+    ${CROSSPAD_GUI_DIR}/src/widgets/gui_helpers.cpp
+)
+target_include_directories(seq_step_grid_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CROSSPAD_GUI_DIR}/include)
+target_compile_options(seq_step_grid_test PRIVATE -Wall -Wextra -O1)
+target_link_libraries(seq_step_grid_test PRIVATE seq_test_core seq_test_lvgl)
+add_test(NAME seq_step_grid_test COMMAND seq_step_grid_test)
