@@ -185,9 +185,15 @@ float playhead();
 int     u_ticks() { return TBAR / RES_STEPS[S.res]; }
 int32_t snap_t(int32_t t) { const int u = u_ticks(); return (int32_t)std::lround((double)t / u) * u; }
 int32_t snap16(int32_t t) { return (int32_t)std::lround((double)t / T16) * T16; }
+/* What a cell of the editor on show is: GRID's value in the GRID view, a
+ * sixteenth in STEP, whose sixteen keys are sixteenths whatever GRID says. The
+ * selection, NUDGE and QNT count in it: with GRID's own value in STEP, a note
+ * on step 2, 4, .. 16 at GRID 1/8 was never the selected one. */
+int     cell_ticks() { return S.view == VIEW_STEP ? T16 : u_ticks(); }
+int32_t snap_cell(int32_t t) { return S.view == VIEW_STEP ? snap16(t) : snap_t(t); }
 bool in_bar(int32_t t, int bar)
 {
-    const int u = u_ticks();
+    const int u = cell_ticks();
     return t >= bar * TBAR - u / 2 && t < bar * TBAR + TBAR - u / 2;
 }
 bool audible(int l)
@@ -233,16 +239,28 @@ Note* cur_note()
 {
     for (uint16_t i = 0; i < s_noteCount; ++i) {
         Note& n = s_notes[i];
-        if (n.pad == S.lane && in_bar(n.t, S.bar) && snap_t(n.t) == S.selT) return &n;
+        if (n.pad == S.lane && in_bar(n.t, S.bar) && snap_cell(n.t) == S.selT) return &n;
     }
     return nullptr;
+}
+
+/// GRID's value or the view changes in @p change: the selection goes to a cell
+/// of what is on show after it, the one of the note selected when there is one.
+template <typename Fn>
+void reselect(Fn change)
+{
+    const Note* cur = cur_note();
+    const int32_t t = cur ? cur->t : S.selT;
+    change();
+    S.selT = snap_cell(t);
+    if (S.selT >= S.bar * TBAR + TBAR) S.selT -= cell_ticks();
 }
 
 bool in_scope(const Note& n)
 {
     if (S.scope == 2) return true;
     if (n.pad != S.lane) return false;
-    return S.scope == 1 || snap_t(n.t) == S.selT;
+    return S.scope == 1 || snap_cell(n.t) == S.selT;
 }
 
 /// Each note EDIT's scope covers, changed by @p fn and written back.
@@ -400,10 +418,32 @@ lv_obj_t* button(lv_obj_t* parent, int32_t x, int32_t y, int32_t w, int32_t h, l
     lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_user_data(b, ud);
     lv_obj_add_event_cb(b, on_btn, LV_EVENT_CLICKED, nullptr);
+    lv_obj_add_event_cb(b, on_btn, LV_EVENT_SHORT_CLICKED, nullptr);
     lv_obj_set_style_outline_color(b, lv_color_white(), LV_STATE_FOCUS_KEY);
     lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
     if (group) lv_group_add_obj(group, b);
     return b;
+}
+
+/// On a key with a hold of its own (on_hold()).
+constexpr lv_obj_flag_t KEY_HOLDS = LV_OBJ_FLAG_USER_1;
+
+/// Gives key @p b a hold: @p cb at LVGL's long press, and no tap on the
+/// release that ends it.
+void on_hold(lv_obj_t* b, lv_event_cb_t cb)
+{
+    lv_obj_add_flag(b, KEY_HOLDS);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_LONG_PRESSED, nullptr);
+}
+
+/// The event is a key's tap. LVGL sends CLICKED on every release, the one
+/// after a long press too, and SHORT_CLICKED only when the press was short:
+/// a key with a hold taps on the second, every other key on the first, so a
+/// slow finger still presses it.
+bool is_tap(lv_event_t* e)
+{
+    const bool holds = lv_obj_has_flag(static_cast<lv_obj_t*>(lv_event_get_current_target(e)), KEY_HOLDS);
+    return lv_event_get_code(e) == (holds ? LV_EVENT_SHORT_CLICKED : LV_EVENT_CLICKED);
 }
 
 /// The font a value is set in: 14 where it fits the tile, 10 where not.
@@ -510,8 +550,7 @@ void build_topbar()
             add_tile(ID_SWING, Kind::Value, 176, 34);
             /* Held, POS opens the scene window: the encoder's way to it,
              * the bar strip being a finger's. */
-            lv_obj_add_event_cb(add_tile(ID_POS, Kind::Value, 212, 32).btn,
-                                [](lv_event_t*) { scene_window_open(); }, LV_EVENT_LONG_PRESSED, nullptr);
+            on_hold(add_tile(ID_POS, Kind::Value, 212, 32).btn, [](lv_event_t*) { scene_window_open(); });
             add_tile(ID_REP, Kind::Value, 246, 30);
             add_tile(ID_MUTE, Kind::Letter, 278, 19);
             add_tile(ID_SOLO, Kind::Letter, 299, 19);
@@ -658,7 +697,7 @@ void paint_topbar()
             case ID_NUDGE_M: {
                 const Note* cur = cur_note();
                 if (S.scope == 0 && cur) {
-                    const int nud = cur->t - snap_t(cur->t);
+                    const int nud = cur->t - snap_cell(cur->t);
                     std::snprintf(buf, sizeof(buf), "%s%d", nud > 0 ? "+" : "", nud);
                 } else {
                     std::snprintf(buf, sizeof(buf), "%s", S.scope == 0 ? "-" : "+/-");
@@ -933,8 +972,8 @@ void header_draw(lv_event_t* e)
 void header_click(lv_event_t* e)
 {
     const lv_point_t p = local_point(e, s_header);
-    if (p.x < 21) { S.view = VIEW_GRID; }
-    else if (p.x < 43) { S.view = VIEW_STEP; S.rackPage = S.lane >= 8; }
+    if (p.x < 21) { reselect([] { S.view = VIEW_GRID; }); }
+    else if (p.x < 43) { reselect([] { S.view = VIEW_STEP; }); S.rackPage = S.lane >= 8; }
     else if (S.view == VIEW_STEP && p.x < 92) { S.rackPage = !S.rackPage; }
     else return;
     request_rebuild();
@@ -1436,6 +1475,7 @@ void clip_bar()
 
 void on_btn(lv_event_t* e)
 {
+    if (!is_tap(e)) return;
     auto* sq = seq();
     if (!sq) return;
     const int ud = ud_of(static_cast<lv_obj_t*>(lv_event_get_current_target(e)));
@@ -1452,8 +1492,7 @@ void on_btn(lv_event_t* e)
         case ID_DUB: crosspad::transportOverdub(); break;
         case ID_BPM: S.popup = POP_TEMPO; S.repOpen = false; break;
         case ID_GRIDRES:
-            S.res = (S.res + 1) % 3;
-            S.selT = snap_t(S.selT);
+            reselect([] { S.res = (S.res + 1) % 3; });
             break;
         case ID_SWING: S.popup = POP_SWING; S.repOpen = false; break;
         case ID_POS:
@@ -1470,8 +1509,8 @@ void on_btn(lv_event_t* e)
         case ID_NUDGE_P: {
             const int d = id == ID_NUDGE_M ? -1 : 1;
             each_in_scope([d](Note& n) {
-                const int lim = u_ticks() / 2 - 1;
-                const int32_t a = snap_t(n.t);
+                const int lim = cell_ticks() / 2 - 1;
+                const int32_t a = snap_cell(n.t);
                 n.t = a + std::max(-lim, std::min(lim, (int)(n.t - a) + d));
             });
             break;
@@ -1487,7 +1526,7 @@ void on_btn(lv_event_t* e)
             each_in_scope([len](Note& n) { n.len = len; });
             break;
         }
-        case ID_QNT: each_in_scope([](Note& n) { n.t = snap_t(n.t); }); break;
+        case ID_QNT: each_in_scope([](Note& n) { n.t = snap_cell(n.t); }); break;
         case ID_CLIP: clip_bar(); break;
         case ID_REPRATE:
             S.rep = idx;
@@ -1628,7 +1667,7 @@ void editor_create(lv_obj_t* root)
 
     build_topbar();
     /* PLAY's hold goes back to bar one, as the transport bar's does. */
-    if (s_tileCount) lv_obj_add_event_cb(s_tiles[0].btn, play_long, LV_EVENT_LONG_PRESSED, nullptr);
+    if (s_tileCount) on_hold(s_tiles[0].btn, play_long);
     paint_topbar();
     if (auto* sq = seq()) sq->setNoteRepeat((crosspad::NoteRepeat)S.rep);
 }
@@ -1668,7 +1707,7 @@ void editor_tick()
         S.dirty = false;
         if (s_builtPage != page()) {
             build_topbar();
-            if (s_tileCount) lv_obj_add_event_cb(s_tiles[0].btn, play_long, LV_EVENT_LONG_PRESSED, nullptr);
+            if (s_tileCount) on_hold(s_tiles[0].btn, play_long);
         }
         if (S.popup != POP_NONE || s_builtPopup != POP_NONE) build_popup();
         full = true;
