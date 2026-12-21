@@ -20,6 +20,7 @@
  */
 
 #include "crosspad-sequencer/SequencerApp.hpp"
+#include "crosspad-gui/design/cp_scale.h"
 #include "seq_internal.h"
 
 // `class App` lives in a different header per platform, but both derive from
@@ -482,12 +483,12 @@ void bounce_close_cb(lv_event_t*)
 lv_obj_t* bounce_button(lv_obj_t* parent, const char* text, lv_event_cb_t cb, void* ud)
 {
     lv_obj_t* b = lv_button_create(parent);
-    lv_obj_set_size(b, LV_PCT(100), 26);
-    lv_obj_set_style_radius(b, 6, 0);
+    lv_obj_set_size(b, LV_PCT(100), CP_S(26));
+    lv_obj_set_style_radius(b, CP_S(6), 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_set_style_bg_color(b, kPanel, 0);
     lv_obj_set_style_outline_color(b, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
+    lv_obj_set_style_outline_width(b, CP_S(2), LV_STATE_FOCUS_KEY);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
     lv_obj_t* l = lv_label_create(b);
     lv_obj_set_style_text_color(l, kText, 0);
@@ -515,7 +516,7 @@ void bounce_track_cb(lv_event_t* e)
     set_text_fmt(s_bounceText, "Bouncing Seq %u to track %u...",
                           (unsigned)(scene + 1), (unsigned)(track + 1));
     s_bounceBar = lv_bar_create(s_bounceBox);
-    lv_obj_set_size(s_bounceBar, LV_PCT(100), 10);
+    lv_obj_set_size(s_bounceBar, LV_PCT(100), CP_S(10));
     lv_bar_set_range(s_bounceBar, 0, 1000);
     lv_obj_set_style_bg_color(s_bounceBar, kPanel, LV_PART_MAIN);
     lv_obj_set_style_bg_color(s_bounceBar, kRec, LV_PART_INDICATOR);
@@ -772,12 +773,12 @@ void src_pick_cb(lv_event_t* e)
 lv_obj_t* src_button(lv_obj_t* parent, const char* text, lv_event_cb_t cb, void* ud, bool on)
 {
     lv_obj_t* b = lv_button_create(parent);
-    lv_obj_set_size(b, LV_PCT(100), 24);
-    lv_obj_set_style_radius(b, 6, 0);
+    lv_obj_set_size(b, LV_PCT(100), CP_S(24));
+    lv_obj_set_style_radius(b, CP_S(6), 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_set_style_bg_color(b, on ? kAccent : kPanel, 0);
     lv_obj_set_style_outline_color(b, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
+    lv_obj_set_style_outline_width(b, CP_S(2), LV_STATE_FOCUS_KEY);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
     lv_obj_t* l = lv_label_create(b);
     lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);
@@ -852,8 +853,8 @@ void src_cb(lv_event_t*)
     lv_obj_add_flag(s_srcBox, LV_OBJ_FLAG_FLOATING);
     lv_obj_set_style_bg_color(s_srcBox, kBg, 0);
     lv_obj_set_style_bg_opa(s_srcBox, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(s_srcBox, 8, 0);
-    lv_obj_set_style_pad_row(s_srcBox, 4, 0);
+    lv_obj_set_style_pad_all(s_srcBox, CP_S(8), 0);
+    lv_obj_set_style_pad_row(s_srcBox, CP_S(4), 0);
     lv_obj_set_flex_flow(s_srcBox, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(s_srcBox, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -869,7 +870,7 @@ void src_cb(lv_event_t*)
     lv_obj_set_width(s_srcList, LV_PCT(100));
     lv_obj_set_flex_grow(s_srcList, 1);
     lv_obj_set_flex_flow(s_srcList, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(s_srcList, 3, 0);
+    lv_obj_set_style_pad_row(s_srcList, CP_S(3), 0);
 
     /* What Pitch Play is set to: the pads' range and what a pad makes. Read
      * only, and it used to be two rows of -/+ here. They are gone on purpose:
@@ -902,8 +903,8 @@ void src_cb(lv_event_t*)
     lv_label_set_text(s_srcNoteLbl, "");
 
     lv_obj_t* close = lv_button_create(s_srcBox);
-    lv_obj_set_size(close, LV_PCT(100), 24);
-    lv_obj_set_style_radius(close, 6, 0);
+    lv_obj_set_size(close, LV_PCT(100), CP_S(24));
+    lv_obj_set_style_radius(close, CP_S(6), 0);
     lv_obj_set_style_shadow_width(close, 0, 0);
     lv_obj_set_style_bg_color(close, kPanel, 0);
     s_srcClose = close;
@@ -934,8 +935,8 @@ void bounce_cb(lv_event_t*)
     lv_obj_add_flag(s_bounceBox, LV_OBJ_FLAG_FLOATING);
     lv_obj_set_style_bg_color(s_bounceBox, kBg, 0);
     lv_obj_set_style_bg_opa(s_bounceBox, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(s_bounceBox, 8, 0);
-    lv_obj_set_style_pad_row(s_bounceBox, 5, 0);
+    lv_obj_set_style_pad_all(s_bounceBox, CP_S(8), 0);
+    lv_obj_set_style_pad_row(s_bounceBox, CP_S(5), 0);
     lv_obj_set_flex_flow(s_bounceBox, LV_FLEX_FLOW_COLUMN);
     s_bounceGroup = lv_group_create();
     if (lv_indev_t* enc = encoder()) lv_indev_set_group(enc, s_bounceGroup);
@@ -962,25 +963,25 @@ void bounce_cb(lv_event_t*)
     lv_obj_remove_style_all(grid);
     lv_obj_set_size(grid, LV_PCT(100), LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
-    lv_obj_set_style_pad_row(grid, 4, 0);
-    lv_obj_set_style_pad_column(grid, 4, 0);
+    lv_obj_set_style_pad_row(grid, CP_S(4), 0);
+    lv_obj_set_style_pad_column(grid, CP_S(4), 0);
     lv_obj_remove_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
     for (int i = 0; i < offered; ++i) {
         char label[16];
         lv_snprintf(label, sizeof(label), "Track %d", i + 1);
-        lv_obj_set_size(bounce_button(grid, label, bounce_track_cb, (void*)(intptr_t)i), LV_PCT(49), 24);
+        lv_obj_set_size(bounce_button(grid, label, bounce_track_cb, (void*)(intptr_t)i), LV_PCT(49), CP_S(24));
     }
-    lv_obj_set_height(bounce_button(s_bounceBox, "Cancel", bounce_close_cb, nullptr), 24);
+    lv_obj_set_height(bounce_button(s_bounceBox, "Cancel", bounce_close_cb, nullptr), CP_S(24));
 }
 
 lv_obj_t* make_row(lv_obj_t* parent, int32_t h)
 {
     lv_obj_t* r = lv_obj_create(parent);
     lv_obj_remove_style_all(r);
-    lv_obj_set_size(r, LV_PCT(100), h);
+    lv_obj_set_size(r, LV_PCT(100), CP_S(h));
     lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(r, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(r, 3, 0);
+    lv_obj_set_style_pad_column(r, CP_S(3), 0);
     lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE);
     return r;
 }
@@ -1080,14 +1081,14 @@ void track_bounce_open_cb(lv_event_t* e) { scene_window_close(); track_bounce_cb
 lv_obj_t* scene_button(lv_obj_t* parent, int32_t w, const char* text, lv_event_cb_t cb)
 {
     lv_obj_t* b = lv_button_create(parent);
-    lv_obj_set_size(b, w, 28);
+    lv_obj_set_size(b, CP_S(w), CP_S(28));
     lv_obj_set_style_pad_all(b, 0, 0);
-    lv_obj_set_style_radius(b, 6, 0);
+    lv_obj_set_style_radius(b, CP_S(6), 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_set_style_bg_color(b, kPanel, 0);
     lv_obj_set_style_bg_color(b, lv_color_hex(0x2C3239), LV_STATE_PRESSED);
     lv_obj_set_style_outline_color(b, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
+    lv_obj_set_style_outline_width(b, CP_S(2), LV_STATE_FOCUS_KEY);
     if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
     lv_obj_t* l = lv_label_create(b);
     lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);
@@ -1114,15 +1115,15 @@ void scene_window_build()
 
     lv_obj_t* p = lv_obj_create(s_sceneWin);
     lv_obj_remove_style_all(p);
-    lv_obj_set_size(p, 304, 228);
+    lv_obj_set_size(p, CP_S(304), CP_S(228));
     lv_obj_center(p);
     lv_obj_set_style_bg_color(p, kBg, 0);
     lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(p, 8, 0);
+    lv_obj_set_style_radius(p, CP_S(8), 0);
     lv_obj_set_style_border_color(p, lv_color_hex(0x3A4048), 0);
-    lv_obj_set_style_border_width(p, 1, 0);
-    lv_obj_set_style_pad_all(p, 7, 0);
-    lv_obj_set_style_pad_row(p, 5, 0);
+    lv_obj_set_style_border_width(p, CP_S(1), 0);
+    lv_obj_set_style_pad_all(p, CP_S(7), 0);
+    lv_obj_set_style_pad_row(p, CP_S(5), 0);
     lv_obj_set_flex_flow(p, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -1132,7 +1133,7 @@ void scene_window_build()
     lv_obj_set_flex_grow(title, 1);
     lv_label_set_text(title, in_track() ? "TRACK" : "SCENE");
     lv_obj_t* done = scene_button(head, 56, LV_SYMBOL_OK " Done", scene_close_cb);
-    lv_obj_set_height(done, 20);
+    lv_obj_set_height(done, CP_S(20));
     lv_obj_set_style_bg_color(done, kAccent, 0);
     lv_obj_set_style_text_color(lv_obj_get_child(done, 0), kInk, 0);
 
@@ -1141,7 +1142,7 @@ void scene_window_build()
     lv_obj_t* r1 = make_row(p, 28);
     s_sceneKeys[0] = scene_button(r1, 32, LV_SYMBOL_LEFT, scene_prev_cb);
     s_sceneName = lv_label_create(r1);
-    lv_obj_set_width(s_sceneName, 80);
+    lv_obj_set_width(s_sceneName, CP_S(80));
     lv_obj_set_style_text_font(s_sceneName, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_align(s_sceneName, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(s_sceneName, "");

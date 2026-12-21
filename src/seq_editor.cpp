@@ -21,6 +21,7 @@
  */
 
 #include "seq_internal.h"
+#include "crosspad-gui/design/cp_scale.h"
 
 #include "crosspad/kit/IKitManager.hpp"
 #include "crosspad/kit/KitInfo.hpp"
@@ -358,11 +359,11 @@ lv_obj_t* box(lv_obj_t* parent, int32_t x, int32_t y, int32_t w, int32_t h, lv_c
 {
     lv_obj_t* o = lv_obj_create(parent);
     lv_obj_remove_style_all(o);
-    lv_obj_set_pos(o, x, y);
-    lv_obj_set_size(o, w, h);
+    lv_obj_set_pos(o, CP_S(x), CP_S(y));
+    lv_obj_set_size(o, CP_S(w), CP_S(h));
     lv_obj_set_style_bg_color(o, bg, 0);
     lv_obj_set_style_bg_opa(o, opa, 0);
-    lv_obj_set_style_radius(o, radius, 0);
+    lv_obj_set_style_radius(o, CP_S(radius), 0);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
     return o;
@@ -401,7 +402,7 @@ lv_obj_t* button(lv_obj_t* parent, int32_t x, int32_t y, int32_t w, int32_t h, l
     lv_obj_set_user_data(b, ud);
     lv_obj_add_event_cb(b, on_btn, LV_EVENT_CLICKED, nullptr);
     lv_obj_set_style_outline_color(b, lv_color_white(), LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
+    lv_obj_set_style_outline_width(b, CP_S(2), LV_STATE_FOCUS_KEY);
     if (group) lv_group_add_obj(group, b);
     return b;
 }
@@ -458,13 +459,13 @@ Tile& add_tile(int id, Kind kind, int32_t x, int32_t w, int idx = 0)
         t.btn = box(s_top, x, 2, w, 28, C_INK, TILE_OPA, 6);
         t.key = text(t.btn, "", F8, C_INK);
         lv_obj_set_style_text_opa(t.key, 205, 0);
-        lv_obj_align(t.key, LV_ALIGN_TOP_MID, 0, 2);
+        lv_obj_align(t.key, LV_ALIGN_TOP_MID, 0, CP_S(2));
         lv_obj_t* m = button(t.btn, 2, 13, 15, 13, C_INK, 41, 4, UD(id, 0), main_group());
         lv_obj_center(text(m, LV_SYMBOL_LEFT, F10, C_INK));
         lv_obj_t* p = button(t.btn, w - 17, 13, 15, 13, C_INK, 41, 4, UD(id + 1, 0), main_group());
         lv_obj_center(text(p, LV_SYMBOL_RIGHT, F10, C_INK));
         t.val = text(t.btn, "", F10, C_INK);
-        lv_obj_align(t.val, LV_ALIGN_BOTTOM_MID, 0, -2);
+        lv_obj_align(t.val, LV_ALIGN_BOTTOM_MID, 0, CP_S(-2));
         return t;
     }
     t.btn = button(s_top, x, 2, w, 28, C_INK, TILE_OPA, 6, UD(id, idx), main_group());
@@ -472,9 +473,9 @@ Tile& add_tile(int id, Kind kind, int32_t x, int32_t w, int idx = 0)
         case Kind::Value:
             t.key = text(t.btn, "", F8, C_INK);
             lv_obj_set_style_text_opa(t.key, 205, 0);
-            lv_obj_align(t.key, LV_ALIGN_TOP_MID, 0, 3);
+            lv_obj_align(t.key, LV_ALIGN_TOP_MID, 0, CP_S(3));
             t.val = text(t.btn, "", F14, C_INK);
-            lv_obj_align(t.val, LV_ALIGN_BOTTOM_MID, 0, -1);
+            lv_obj_align(t.val, LV_ALIGN_BOTTOM_MID, 0, CP_S(-1));
             break;
         case Kind::Icon:
         case Kind::Letter:
@@ -484,17 +485,17 @@ Tile& add_tile(int id, Kind kind, int32_t x, int32_t w, int idx = 0)
         case Kind::Dot:
             t.dot = box(t.btn, (w - 10) / 2, 4, 10, 10, C_RED, 140, LV_RADIUS_CIRCLE);
             t.val = text(t.btn, "", F10, C_INK);   // the count-in, over the dot
-            lv_obj_align(t.val, LV_ALIGN_TOP_MID, 0, 2);
+            lv_obj_align(t.val, LV_ALIGN_TOP_MID, 0, CP_S(2));
             t.key = text(t.btn, "", F8, C_INK);
-            lv_obj_align(t.key, LV_ALIGN_BOTTOM_MID, 0, -3);
+            lv_obj_align(t.key, LV_ALIGN_BOTTOM_MID, 0, CP_S(-3));
             break;
         case Kind::Rate: {
             const char* nm = REP_L[idx];
             const bool sub = idx == 0 || nm[std::strlen(nm) - 1] == 'T';
             t.val = text(t.btn, "", F14, C_INK);
-            lv_obj_align(t.val, LV_ALIGN_TOP_MID, 0, sub ? 2 : 7);
+            lv_obj_align(t.val, LV_ALIGN_TOP_MID, 0, CP_S(sub ? 2 : 7));
             t.key = text(t.btn, "", F8, C_INK);
-            lv_obj_align(t.key, LV_ALIGN_BOTTOM_MID, 0, -3);
+            lv_obj_align(t.key, LV_ALIGN_BOTTOM_MID, 0, CP_S(-3));
             break;
         }
         case Kind::Split:
@@ -724,6 +725,10 @@ void paint_topbar()
 }
 
 // ── drawing ────────────────────────────────────────────────────────────────
+// The helpers take design pixels from the object's corner and draw display
+// pixels (cp_scale.h): the same picture at any UI scale.
+
+float ds(float v) { return v * cp_ui_scale(); }
 
 void fill(lv_layer_t* layer, const lv_area_t* o, float x, float y, float w, float h, lv_color_t c, lv_opa_t opa,
           int32_t radius)
@@ -732,9 +737,9 @@ void fill(lv_layer_t* layer, const lv_area_t* o, float x, float y, float w, floa
     lv_draw_rect_dsc_init(&d);
     d.bg_color = c;
     d.bg_opa = opa;
-    d.radius = radius;
-    lv_area_t a = {(int32_t)(o->x1 + x), (int32_t)(o->y1 + y), (int32_t)(o->x1 + x + w) - 1,
-                   (int32_t)(o->y1 + y + h) - 1};
+    d.radius = cp_s(radius);
+    lv_area_t a = {(int32_t)(o->x1 + ds(x)), (int32_t)(o->y1 + ds(y)), (int32_t)(o->x1 + ds(x + w)) - 1,
+                   (int32_t)(o->y1 + ds(y + h)) - 1};
     if (a.x2 < a.x1) a.x2 = a.x1;
     lv_draw_rect(layer, &d, &a);
 }
@@ -746,11 +751,11 @@ void frame(lv_layer_t* layer, const lv_area_t* o, float x, float y, float w, flo
     lv_draw_rect_dsc_init(&d);
     d.bg_opa = LV_OPA_TRANSP;
     d.border_color = c;
-    d.border_width = bw;
+    d.border_width = cp_s(bw);
     d.border_opa = LV_OPA_COVER;
-    d.radius = radius;
-    lv_area_t a = {(int32_t)(o->x1 + x), (int32_t)(o->y1 + y), (int32_t)(o->x1 + x + w) - 1,
-                   (int32_t)(o->y1 + y + h) - 1};
+    d.radius = cp_s(radius);
+    lv_area_t a = {(int32_t)(o->x1 + ds(x)), (int32_t)(o->y1 + ds(y)), (int32_t)(o->x1 + ds(x + w)) - 1,
+                   (int32_t)(o->y1 + ds(y + h)) - 1};
     lv_draw_rect(layer, &d, &a);
 }
 
@@ -764,7 +769,8 @@ void label(lv_layer_t* layer, const lv_area_t* o, int32_t x, int32_t y, int32_t 
     d.text = s;
     d.text_local = 1;
     d.align = align;
-    lv_area_t a = {o->x1 + x, o->y1 + y, o->x1 + x + w - 1, o->y1 + y + lv_font_get_line_height(f)};
+    lv_area_t a = {o->x1 + cp_s(x), o->y1 + cp_s(y), o->x1 + cp_s(x + w) - 1,
+                   o->y1 + cp_s(y) + lv_font_get_line_height(f)};
     lv_draw_label(layer, &d, &a);
 }
 
@@ -773,13 +779,13 @@ void line(lv_layer_t* layer, const lv_area_t* o, float x1, float y1, float x2, f
     lv_draw_line_dsc_t d;
     lv_draw_line_dsc_init(&d);
     d.color = c;
-    d.width = w;
+    d.width = cp_s(w);
     d.round_start = 1;
     d.round_end = 1;
-    d.p1.x = (lv_value_precise_t)(o->x1 + x1);
-    d.p1.y = (lv_value_precise_t)(o->y1 + y1);
-    d.p2.x = (lv_value_precise_t)(o->x1 + x2);
-    d.p2.y = (lv_value_precise_t)(o->y1 + y2);
+    d.p1.x = (lv_value_precise_t)(o->x1 + ds(x1));
+    d.p1.y = (lv_value_precise_t)(o->y1 + ds(y1));
+    d.p2.x = (lv_value_precise_t)(o->x1 + ds(x2));
+    d.p2.y = (lv_value_precise_t)(o->y1 + ds(y2));
     lv_draw_line(layer, &d);
 }
 
@@ -789,8 +795,8 @@ lv_point_t local_point(lv_event_t* e, lv_obj_t* obj)
     lv_area_t a;
     if (lv_indev_t* in = lv_event_get_indev(e)) lv_indev_get_point(in, &p);
     lv_obj_get_coords(obj, &a);
-    p.x -= a.x1;
-    p.y -= a.y1;
+    p.x = cp_unscale(p.x - a.x1);
+    p.y = cp_unscale(p.y - a.y1);
     return p;
 }
 
@@ -1186,7 +1192,7 @@ lv_obj_t* pop_btn(lv_obj_t* panel, int32_t x, int32_t y, int32_t w, int32_t h, c
 void pop_row_label(lv_obj_t* panel, int32_t y, int32_t h, const char* s)
 {
     lv_obj_t* t = text(panel, s, F10, C_DIM);
-    lv_obj_set_pos(t, 10, y + (h - 12) / 2);
+    lv_obj_set_pos(t, CP_S(10), CP_S(y + (h - 12) / 2));
 }
 
 /// The value the encoder turns in a window: clicked, a turn is a step.
@@ -1218,16 +1224,16 @@ void pop_value_row(lv_obj_t* panel, const char* key, const char* val, int idM, i
     lv_obj_center(text(m, LV_SYMBOL_MINUS, F14, C_TEXT));
     lv_obj_t* v = editable_box(panel);
     lv_obj_remove_style_all(v);
-    lv_obj_set_pos(v, 114, 36);
-    lv_obj_set_size(v, 66, 28);
+    lv_obj_set_pos(v, CP_S(114), CP_S(36));
+    lv_obj_set_size(v, CP_S(66), CP_S(28));
     lv_obj_set_style_bg_color(v, C_BG, 0);
     lv_obj_set_style_bg_opa(v, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(v, 6, 0);
+    lv_obj_set_style_radius(v, CP_S(6), 0);
     lv_obj_set_style_border_color(v, lv_color_white(), 0);
-    lv_obj_set_style_border_width(v, 2, 0);
+    lv_obj_set_style_border_width(v, CP_S(2), 0);
     lv_obj_set_style_border_color(v, C_LIME, LV_STATE_EDITED);
     lv_obj_set_style_outline_color(v, lv_color_white(), LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(v, 2, LV_STATE_FOCUS_KEY);
+    lv_obj_set_style_outline_width(v, CP_S(2), LV_STATE_FOCUS_KEY);
     lv_obj_remove_flag(v, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_user_data(v, UD(idVal, 0));
     lv_obj_add_event_cb(v, value_key, LV_EVENT_KEY, nullptr);
@@ -1243,16 +1249,16 @@ lv_obj_t* pop_panel(int32_t y, int32_t h, const char* title, const char* sub)
     (void)ov;
     lv_obj_t* p = box(s_pop, (s_W - 304) / 2, y + (s_H - 240) / 2, 304, h, C_GRID, LV_OPA_COVER, 8);
     lv_obj_set_style_border_color(p, C_LINE, 0);
-    lv_obj_set_style_border_width(p, 1, 0);
-    lv_obj_set_style_shadow_width(p, 24, 0);
+    lv_obj_set_style_border_width(p, CP_S(1), 0);
+    lv_obj_set_style_shadow_width(p, CP_S(24), 0);
     lv_obj_set_style_shadow_color(p, lv_color_black(), 0);
     lv_obj_set_style_shadow_opa(p, 128, 0);
     lv_obj_add_flag(p, LV_OBJ_FLAG_CLICKABLE);   // a tap inside the panel does not close it
     lv_obj_t* t = text(p, title, F14, C_TEXT);
-    lv_obj_set_pos(t, 10, 8);
+    lv_obj_set_pos(t, CP_S(10), CP_S(8));
     if (sub) {
         lv_obj_t* s = text(p, sub, F10, C_AMBER);
-        lv_obj_set_pos(s, 66, 11);
+        lv_obj_set_pos(s, CP_S(66), CP_S(11));
     }
     lv_obj_t* done = button(p, 250, 6, 46, 22, C_LIME, LV_OPA_COVER, 6, UD(ID_POP_CLOSE, 0), s_popGroup);
     lv_obj_center(text(done, LV_SYMBOL_OK " Done", F10, C_BG));
@@ -1605,7 +1611,7 @@ void invalidate_head(int32_t x)
     if (x < 0 || !s_editor) return;
     lv_area_t a;
     lv_obj_get_coords(s_editor, &a);
-    lv_area_t col = {a.x1 + x, a.y1, a.x1 + x + 1, a.y2};
+    lv_area_t col = {a.x1 + cp_s(x), a.y1, a.x1 + cp_s(x + 1) + 1, a.y2};
     lv_obj_invalidate_area(s_editor, &col);
 }
 
@@ -1617,8 +1623,8 @@ void editor_create(lv_obj_t* root)
 {
     s_root = root;
     lv_obj_update_layout(root);
-    s_W = LV_MAX(320, lv_obj_get_width(root));
-    s_H = LV_MAX(240, lv_obj_get_height(root));
+    s_W = LV_MAX(320, cp_unscale(lv_obj_get_width(root)));
+    s_H = LV_MAX(240, cp_unscale(lv_obj_get_height(root)));
     GW = s_W - 46;
     PB_W = s_W - 48;
     RH = ed_h() / 16.0f;
@@ -1649,8 +1655,8 @@ void editor_create(lv_obj_t* root)
 
     s_editor = editable_box(root);
     lv_obj_remove_style_all(s_editor);
-    lv_obj_set_pos(s_editor, 0, 56);
-    lv_obj_set_size(s_editor, s_W, ed_h());
+    lv_obj_set_pos(s_editor, 0, CP_S(56));
+    lv_obj_set_size(s_editor, CP_S(s_W), CP_S(ed_h()));
     lv_obj_set_style_bg_color(s_editor, C_BG, 0);
     lv_obj_set_style_bg_opa(s_editor, LV_OPA_COVER, 0);
     lv_obj_remove_flag(s_editor, LV_OBJ_FLAG_SCROLLABLE);
