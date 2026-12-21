@@ -409,7 +409,11 @@ lv_obj_t* button(lv_obj_t* parent, int32_t x, int32_t y, int32_t w, int32_t h, l
 /// The font a value is set in: 14 where it fits the tile, 10 where not.
 const lv_font_t* value_font(const char* s, int32_t w)
 {
-    return lv_text_get_width(s, (uint32_t)std::strlen(s), F14, 0) <= w - 4 ? F14 : F10;
+    /* lv_text_get_size(), not lv_text_get_width(): the latter went private
+     * in LVGL 9.4 (the PC simulator's LVGL), the former is public in both. */
+    lv_point_t sz;
+    lv_text_get_size(&sz, s, F14, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    return sz.x <= w - 4 ? F14 : F10;
 }
 
 // ── the green row ──────────────────────────────────────────────────────────
