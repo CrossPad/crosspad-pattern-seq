@@ -46,6 +46,7 @@ GPL-3.0-or-later — see [LICENSE](LICENSE).
 
 ## Changelog
 
+- **0.15.1**: fix: PLAY held stops at bar one instead of starting again
 - **0.15.0**: new Sequencer screen with its own transport row
 - **0.14.0**: note repeat panel
 - **0.13.1**: fix: top row fits under the transport bar
