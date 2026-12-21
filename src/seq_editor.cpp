@@ -1135,10 +1135,18 @@ void editor_click(lv_event_t* e)
 /// enters edit mode, turns move the cursor, a click places, a hold leaves.
 lv_obj_t* editable_box(lv_obj_t* parent)
 {
+    /* A plain object the encoder edits: lv_obj's own class under it, so the
+     * object is an lv_obj to LVGL's type checks (with LV_USE_ASSERT_OBJ, as
+     * the PC simulator builds, a copy of lv_obj_class with no base failed
+     * them on the first layout). No constructor, destructor or event handler
+     * of its own: the base class's run. */
     static lv_obj_class_t cls;
     if (cls.instance_size == 0) {
         cls = lv_obj_class;
-        cls.base_class = lv_obj_class.base_class;
+        cls.base_class = &lv_obj_class;
+        cls.constructor_cb = nullptr;
+        cls.destructor_cb = nullptr;
+        cls.event_cb = nullptr;
         cls.editable = LV_OBJ_CLASS_EDITABLE_TRUE;
         cls.name = "seq_editor";
     }
