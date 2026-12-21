@@ -1,7 +1,7 @@
 {
   "name": "Sequencer",
   "id": "sequencer",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "Record, loop and erase scenes on the pads",
   "category": "music",
   "icon": "sequencer.png",
@@ -15,6 +15,7 @@
     "crosspad-gui": ">=2.22.0,<3.0.0"
   },
   "changelog": [
+    "0.15.1: PLAY held stops the pattern and leaves it at bar one, as the manual says: the release of the hold was taken as a tap too, so the pattern stopped and then started again from bar one. POS held opens the scene window without also stepping the bar on show. Both by finger and by the encoder.",
     "0.15.0: concept D screen -- the Sequencer gets its own green transport row (PLAY, SEQ/EDIT, REC, DUB, BPM, GRID, SWING, POS, REP, mute, solo) in place of the shared bar, a bar strip, and two editors over the scene: GRID (16 pads by the bar) and STEP (8 pads a page with mute, volume and pan knobs and 16 steps). Notes are added, removed, nudged and changed in velocity and length, quantized, and a bar copied and pasted (EDIT page, scope NOTE/ROW/BAR). Tempo window: BPM, TAP, loop length, metronome on/off, sound (click, wood, hat) and level, count-in, record quantize and its strength. Swing window: amount, presets, subdivision 1/8-1/32, all pads or this pad. Scenes, x2, /2, ERASE, CLEAR, SRC, SYNC, 16 LEVELS, PRE, BOUNCE and the way to Arrange are in the scene window, opened from the bar strip or POS held. CLIP EDIT in Arrange on a song that plays no longer stops it: the song plays on and PLAY / STOP here are its; the playhead and POS follow the song's position in the block, REC / DUB show the song take's count-in, and a DUB shows its hits in the same lap. Requires core 2.58 and gui 2.22.",
     "0.14.0: note repeat -- REP on the soft keys opens a panel of eight big cells under the pattern (OFF, 1/4, 1/8, 1/8T, 1/16, 1/16T, 1/32, 1/32T): a pad held plays again on every line of the rate, on the grid while the pattern runs and from the press while it is stopped, and REC/DUB take the repeats into the scene. The encoder turns the rate as soon as the panel opens; tapping a cell picks it, tapping the lit one turns it off. REP again hides the panel, turns repeat off and gives the pattern its full height back; the rate and whether the panel was open are kept for the next visit. Requires core 2.50.",
     "0.13.1: the top row (scenes, length, bars, quantize, SWING) sits under the 40 px transport bar instead of 5 px beneath it, the grid 10 px shorter; the design was drawn for a 30 px bar.",

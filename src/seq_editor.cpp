@@ -400,10 +400,32 @@ lv_obj_t* button(lv_obj_t* parent, int32_t x, int32_t y, int32_t w, int32_t h, l
     lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_user_data(b, ud);
     lv_obj_add_event_cb(b, on_btn, LV_EVENT_CLICKED, nullptr);
+    lv_obj_add_event_cb(b, on_btn, LV_EVENT_SHORT_CLICKED, nullptr);
     lv_obj_set_style_outline_color(b, lv_color_white(), LV_STATE_FOCUS_KEY);
     lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
     if (group) lv_group_add_obj(group, b);
     return b;
+}
+
+/// On a key with a hold of its own (on_hold()).
+constexpr lv_obj_flag_t KEY_HOLDS = LV_OBJ_FLAG_USER_1;
+
+/// Gives key @p b a hold: @p cb at LVGL's long press, and no tap on the
+/// release that ends it.
+void on_hold(lv_obj_t* b, lv_event_cb_t cb)
+{
+    lv_obj_add_flag(b, KEY_HOLDS);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_LONG_PRESSED, nullptr);
+}
+
+/// The event is a key's tap. LVGL sends CLICKED on every release, the one
+/// after a long press too, and SHORT_CLICKED only when the press was short:
+/// a key with a hold taps on the second, every other key on the first, so a
+/// slow finger still presses it.
+bool is_tap(lv_event_t* e)
+{
+    const bool holds = lv_obj_has_flag(static_cast<lv_obj_t*>(lv_event_get_current_target(e)), KEY_HOLDS);
+    return lv_event_get_code(e) == (holds ? LV_EVENT_SHORT_CLICKED : LV_EVENT_CLICKED);
 }
 
 /// The font a value is set in: 14 where it fits the tile, 10 where not.
@@ -510,8 +532,7 @@ void build_topbar()
             add_tile(ID_SWING, Kind::Value, 176, 34);
             /* Held, POS opens the scene window: the encoder's way to it,
              * the bar strip being a finger's. */
-            lv_obj_add_event_cb(add_tile(ID_POS, Kind::Value, 212, 32).btn,
-                                [](lv_event_t*) { scene_window_open(); }, LV_EVENT_LONG_PRESSED, nullptr);
+            on_hold(add_tile(ID_POS, Kind::Value, 212, 32).btn, [](lv_event_t*) { scene_window_open(); });
             add_tile(ID_REP, Kind::Value, 246, 30);
             add_tile(ID_MUTE, Kind::Letter, 278, 19);
             add_tile(ID_SOLO, Kind::Letter, 299, 19);
@@ -1436,6 +1457,7 @@ void clip_bar()
 
 void on_btn(lv_event_t* e)
 {
+    if (!is_tap(e)) return;
     auto* sq = seq();
     if (!sq) return;
     const int ud = ud_of(static_cast<lv_obj_t*>(lv_event_get_current_target(e)));
@@ -1628,7 +1650,7 @@ void editor_create(lv_obj_t* root)
 
     build_topbar();
     /* PLAY's hold goes back to bar one, as the transport bar's does. */
-    if (s_tileCount) lv_obj_add_event_cb(s_tiles[0].btn, play_long, LV_EVENT_LONG_PRESSED, nullptr);
+    if (s_tileCount) on_hold(s_tiles[0].btn, play_long);
     paint_topbar();
     if (auto* sq = seq()) sq->setNoteRepeat((crosspad::NoteRepeat)S.rep);
 }
@@ -1668,7 +1690,7 @@ void editor_tick()
         S.dirty = false;
         if (s_builtPage != page()) {
             build_topbar();
-            if (s_tileCount) lv_obj_add_event_cb(s_tiles[0].btn, play_long, LV_EVENT_LONG_PRESSED, nullptr);
+            if (s_tileCount) on_hold(s_tiles[0].btn, play_long);
         }
         if (S.popup != POP_NONE || s_builtPopup != POP_NONE) build_popup();
         full = true;
