@@ -1,7 +1,7 @@
 {
   "name": "Sequencer",
   "id": "sequencer",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "Record, loop and erase scenes on the pads",
   "category": "music",
   "icon": "sequencer.png",
@@ -12,9 +12,10 @@
   ],
   "requires": {
     "crosspad-core": ">=2.61.0,<3.0.0",
-    "crosspad-gui": ">=2.21.0,<3.0.0"
+    "crosspad-gui": ">=2.25.0,<3.0.0"
   },
   "changelog": [
+    "0.17.0: its lengths go through crosspad-gui's UI scale (CP_S / cp_unscale), so the PC simulator draws it at its window's own resolution (--hires); it fills an area larger than 320x200; at 320x240 only the focus's ring is new, light and dark, the same as elsewhere. The editors no longer make draw tasks for what lies outside the stripe being drawn. Requires gui 2.25.",
     "0.16.0: the screen goes under the shared transport bar again -- the green row keeps only what the shared bar has not (SEQ/EDIT, LOOP, GRID, SWING, POS, REP, mute, solo; PLAY, REC, DUB and the tempo are the shared bar's). A third view, PAD, for the encoder: one pad's steps of the bar, big, a turn a step on into the next bar, a click a note in or out, with the note under the cursor and every pad over the whole loop under it. A pad hit selects its pad in every view and focuses its note in the bar on show -- the one nearest the playhead (the hit a take just recorded) or, stopped, the cursor -- for EDIT's keys; the view switch left of the ruler is a key the encoder reaches (a click is the next view). The grid has triplet resolutions (1/8T, 1/16T), and record quantize offers 1/8T and 1/16T. LOOP opens the Tempo window. Requires core 2.61 and gui 2.21.",
     "0.15.0: concept D screen -- the Sequencer gets its own green transport row (PLAY, SEQ/EDIT, REC, DUB, BPM, GRID, SWING, POS, REP, mute, solo) in place of the shared bar, a bar strip, and two editors over the scene: GRID (16 pads by the bar) and STEP (8 pads a page with mute, volume and pan knobs and 16 steps). Notes are added, removed, nudged and changed in velocity and length, quantized, and a bar copied and pasted (EDIT page, scope NOTE/ROW/BAR). Tempo window: BPM, TAP, loop length, metronome on/off, sound (click, wood, hat) and level, count-in, record quantize and its strength. Swing window: amount, presets, subdivision 1/8-1/32, all pads or this pad. Scenes, x2, /2, ERASE, CLEAR, SRC, SYNC, 16 LEVELS, PRE, BOUNCE and the way to Arrange are in the scene window, opened from the bar strip or POS held. CLIP EDIT in Arrange on a song that plays no longer stops it: the song plays on and PLAY / STOP here are its; the playhead and POS follow the song's position in the block, REC / DUB show the song take's count-in, and a DUB shows its hits in the same lap. Requires core 2.58 and gui 2.22.",
     "0.14.0: note repeat -- REP on the soft keys opens a panel of eight big cells under the pattern (OFF, 1/4, 1/8, 1/8T, 1/16, 1/16T, 1/32, 1/32T): a pad held plays again on every line of the rate, on the grid while the pattern runs and from the press while it is stopped, and REC/DUB take the repeats into the scene. The encoder turns the rate as soon as the panel opens; tapping a cell picks it, tapping the lit one turns it off. REP again hides the panel, turns repeat off and gives the pattern its full height back; the rate and whether the panel was open are kept for the next visit. Requires core 2.50.",
