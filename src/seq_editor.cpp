@@ -789,17 +789,6 @@ void line(lv_layer_t* layer, const lv_area_t* o, float x1, float y1, float x2, f
     lv_draw_line(layer, &d);
 }
 
-lv_point_t local_point(lv_event_t* e, lv_obj_t* obj)
-{
-    lv_point_t p = {0, 0};
-    lv_area_t a;
-    if (lv_indev_t* in = lv_event_get_indev(e)) lv_indev_get_point(in, &p);
-    lv_obj_get_coords(obj, &a);
-    p.x = cp_unscale(p.x - a.x1);
-    p.y = cp_unscale(p.y - a.y1);
-    return p;
-}
-
 bool from_encoder(lv_event_t* e)
 {
     lv_indev_t* in = lv_event_get_indev(e);
@@ -885,7 +874,7 @@ void posbar_draw(lv_event_t* e)
 
 void posbar_click(lv_event_t* e)
 {
-    const lv_point_t p = local_point(e, s_posbar);
+    const lv_point_t p = cp_touch_in(s_posbar);
     /* The ends are the scene's: its name and its length open the window
      * with everything the screen had before. */
     if (p.x < PB_X || p.x >= PB_X + PB_W) { scene_window_open(); return; }
@@ -960,7 +949,7 @@ void header_draw(lv_event_t* e)
 
 void header_click(lv_event_t* e)
 {
-    const lv_point_t p = local_point(e, s_header);
+    const lv_point_t p = cp_touch_in(s_header);
     if (p.x < 21) { S.view = VIEW_GRID; }
     else if (p.x < 43) { S.view = VIEW_STEP; S.rackPage = S.lane >= 8; }
     else if (S.view == VIEW_STEP && p.x < 92) { S.rackPage = !S.rackPage; }
@@ -1124,7 +1113,7 @@ void editor_click(lv_event_t* e)
         request_rebuild();
         return;
     }
-    const lv_point_t p = local_point(e, s_editor);
+    const lv_point_t p = cp_touch_in(s_editor);
     if (S.view == VIEW_GRID) {
         const int l = NL - 1 - (int)(p.y / RH);
         if (l < 0 || l >= NL) return;
