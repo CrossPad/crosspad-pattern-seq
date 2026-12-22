@@ -41,10 +41,8 @@ void lane_name(uint8_t pad, char* buf, size_t n);
 void scene_window_open();
 bool scene_window_shown();
 
-/// The screen's own encoder group, and the encoder (both nullptr on a
-/// platform without one).
+/// The screen's own encoder group.
 lv_group_t* main_group();
-lv_indev_t* encoder();
 
 /// Concept D, built into @p root (320 x 240, the top row hidden).
 void editor_create(lv_obj_t* root);

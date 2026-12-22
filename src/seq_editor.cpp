@@ -22,6 +22,7 @@
 
 #include "seq_internal.h"
 #include "crosspad-gui/design/cp_scale.h"
+#include "crosspad-gui/components/nav_group.h"
 
 #include "crosspad/kit/IKitManager.hpp"
 #include "crosspad/kit/KitInfo.hpp"
@@ -1287,21 +1288,10 @@ void groove_draw(lv_event_t* e)
 /// A window has the encoder while it is open; the screen gets it back.
 void pop_group_open()
 {
-    lv_indev_t* enc = encoder();
-    if (s_popGroup || !enc || !main_group()) return;
-    s_popGroup = lv_group_create();
-    lv_indev_set_group(enc, s_popGroup);
+    if (!s_popGroup) s_popGroup = crosspad_gui::nav_group_open();
 }
 
-void pop_group_close()
-{
-    if (!s_popGroup) return;
-    if (lv_indev_t* enc = encoder()) {
-        if (lv_indev_get_group(enc) == s_popGroup) lv_indev_set_group(enc, main_group());
-    }
-    lv_group_delete_deferred(s_popGroup);   // the click that closed it is still being read
-    s_popGroup = nullptr;
-}
+void pop_group_close() { crosspad_gui::nav_group_close(s_popGroup); }
 
 void build_popup()
 {
