@@ -44,7 +44,7 @@ bool scene_window_shown();
 /// The screen's own encoder group.
 lv_group_t* main_group();
 
-/// Concept D, built into @p root (320 x 240, the top row hidden).
+/// Concept D, built into @p root (320 x 200, under the shared transport bar).
 void editor_create(lv_obj_t* root);
 /// From the app's timer: transport, playhead, deferred rebuilds.
 void editor_tick();

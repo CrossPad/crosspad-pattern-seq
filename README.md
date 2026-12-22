@@ -8,7 +8,9 @@ Generated from the [CrossPad app template](https://github.com/CrossPad/crosspad-
 
 | Path | Purpose |
 |------|---------|
-| `src/SequencerApp.cpp` | The loop recorder: tempo (blue and locked while a host's MIDI clock drives it), bars, grid, the soft keys shared with an Arrange track (ARR, EDIT into the Sampler or Pitch Play, x2, /2, BOUNCE, held ERASE, CLEAR twice), REP (note repeat: a pad held plays again at the rate picked in the panel REP opens; the encoder turns it), scenes with the count-in in their window, transport, and BOUNCE to the song; `REGISTER_APP` (no pad logic — the pads stay the Sampler's) |
+| `src/SequencerApp.cpp` | Lifecycle and the scene window: scenes, x2, /2, held ERASE, CLEAR twice, SRC (the kit or a Pitch Play instrument), SYNC, 16 LEVELS, PRE, BOUNCE to the song, ARR and EDIT into the Sampler or Pitch Play; `REGISTER_APP` (no pad logic — the pads stay the Sampler's) |
+| `src/seq_editor.cpp` | The screen under the shared transport bar: the green row (SEQ/EDIT, LOOP, GRID, SWING, POS, REP, mute, solo; PLAY, REC, DUB and the tempo are the shared bar's), the bar strip, the ruler and three views — GRID, STEP and PAD (one pad's steps for the encoder, the whole loop under them); a pad hit selects its pad and focuses its note nearest the playhead or the cursor; the Tempo and Swing windows |
+| `src/seq_internal.h` | What the two files share |
 | `CMakeLists.txt` | ESP-IDF component; the PC simulator globs `src/` itself |
 | `crosspad-app.json` | Registry metadata (name, id, platforms, requirements) |
 
@@ -46,7 +48,8 @@ GPL-3.0-or-later — see [LICENSE](LICENSE).
 
 ## Changelog
 
-- **0.16.0**: sharp at any window size on the PC simulator (`--hires`)
+- **0.17.0**: sharp at any window size on the PC simulator (`--hires`)
+- **0.16.0**: under the shared transport bar again, PAD view for the encoder, a pad hit selects its note, triplet grids
 - **0.15.0**: new Sequencer screen with its own transport row
 - **0.14.0**: note repeat panel
 - **0.13.1**: fix: top row fits under the transport bar

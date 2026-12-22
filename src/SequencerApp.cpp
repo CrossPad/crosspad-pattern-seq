@@ -1099,15 +1099,15 @@ void scene_window_build()
 
     lv_obj_t* p = lv_obj_create(s_sceneWin);
     lv_obj_remove_style_all(p);
-    lv_obj_set_size(p, CP_S(304), CP_S(228));
+    lv_obj_set_size(p, CP_S(304), CP_S(196));
     lv_obj_center(p);
     lv_obj_set_style_bg_color(p, kBg, 0);
     lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(p, CP_S(8), 0);
     lv_obj_set_style_border_color(p, lv_color_hex(0x3A4048), 0);
     lv_obj_set_style_border_width(p, CP_S(1), 0);
-    lv_obj_set_style_pad_all(p, CP_S(7), 0);
-    lv_obj_set_style_pad_row(p, CP_S(5), 0);
+    lv_obj_set_style_pad_all(p, CP_S(6), 0);
+    lv_obj_set_style_pad_row(p, CP_S(4), 0);
     lv_obj_set_flex_flow(p, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -1281,10 +1281,6 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
     /* Before anything is built: the scene tag and the window depend on it. */
     adopt_song_track();
 
-    /* The screen has its own transport row: the shared one goes while it is
-     * up, and the app container grows to the whole 320 x 240. */
-    crosspad_gui::transportbar_set_hidden(true);
-
     s_encGroup = crosspad_gui::nav_group_open();
 
     s_root = lv_obj_create(parent);
@@ -1384,8 +1380,6 @@ void Sequencer_destroy(lv_obj_t* root)
     s_syncBtn = s_levelsBtn = s_clearBtn = s_preBtn = s_eraseBtn = nullptr;
     s_clearArmed = false;
     s_root = nullptr;
-
-    crosspad_gui::transportbar_set_hidden(false);
 
     if (root) lv_obj_delete_async(root);
 }
