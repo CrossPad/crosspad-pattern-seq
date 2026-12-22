@@ -730,23 +730,35 @@ void paint_topbar()
 
 float ds(float v) { return v * cp_ui_scale(); }
 
+/* The screen is drawn a stripe at a time and each calls the editor's whole
+ * drawing: what is outside the stripe must not become a draw task. */
+bool in_stripe(const lv_layer_t* layer, const lv_area_t& a)
+{
+    const lv_area_t& c = layer->_clip_area;
+    return a.x1 <= c.x2 && a.x2 >= c.x1 && a.y1 <= c.y2 && a.y2 >= c.y1;
+}
+
 void fill(lv_layer_t* layer, const lv_area_t* o, float x, float y, float w, float h, lv_color_t c, lv_opa_t opa,
           int32_t radius)
 {
+    lv_area_t a = {(int32_t)(o->x1 + ds(x)), (int32_t)(o->y1 + ds(y)), (int32_t)(o->x1 + ds(x + w)) - 1,
+                   (int32_t)(o->y1 + ds(y + h)) - 1};
+    if (a.x2 < a.x1) a.x2 = a.x1;
+    if (!in_stripe(layer, a)) return;
     lv_draw_rect_dsc_t d;
     lv_draw_rect_dsc_init(&d);
     d.bg_color = c;
     d.bg_opa = opa;
     d.radius = cp_s(radius);
-    lv_area_t a = {(int32_t)(o->x1 + ds(x)), (int32_t)(o->y1 + ds(y)), (int32_t)(o->x1 + ds(x + w)) - 1,
-                   (int32_t)(o->y1 + ds(y + h)) - 1};
-    if (a.x2 < a.x1) a.x2 = a.x1;
     lv_draw_rect(layer, &d, &a);
 }
 
 void frame(lv_layer_t* layer, const lv_area_t* o, float x, float y, float w, float h, lv_color_t c, int32_t bw,
            int32_t radius)
 {
+    lv_area_t a = {(int32_t)(o->x1 + ds(x)), (int32_t)(o->y1 + ds(y)), (int32_t)(o->x1 + ds(x + w)) - 1,
+                   (int32_t)(o->y1 + ds(y + h)) - 1};
+    if (!in_stripe(layer, a)) return;
     lv_draw_rect_dsc_t d;
     lv_draw_rect_dsc_init(&d);
     d.bg_opa = LV_OPA_TRANSP;
@@ -754,14 +766,17 @@ void frame(lv_layer_t* layer, const lv_area_t* o, float x, float y, float w, flo
     d.border_width = cp_s(bw);
     d.border_opa = LV_OPA_COVER;
     d.radius = cp_s(radius);
-    lv_area_t a = {(int32_t)(o->x1 + ds(x)), (int32_t)(o->y1 + ds(y)), (int32_t)(o->x1 + ds(x + w)) - 1,
-                   (int32_t)(o->y1 + ds(y + h)) - 1};
     lv_draw_rect(layer, &d, &a);
 }
 
 void label(lv_layer_t* layer, const lv_area_t* o, int32_t x, int32_t y, int32_t w, const char* s,
            const lv_font_t* f, lv_color_t c, lv_text_align_t align)
 {
+    lv_area_t a = {o->x1 + cp_s(x), o->y1 + cp_s(y), o->x1 + cp_s(x + w) - 1,
+                   o->y1 + cp_s(y) + lv_font_get_line_height(f)};
+    lv_area_t wrapped = a;      // a long name goes on under it
+    wrapped.y2 += 2 * lv_font_get_line_height(f);
+    if (!in_stripe(layer, wrapped)) return;
     lv_draw_label_dsc_t d;
     lv_draw_label_dsc_init(&d);
     d.font = f;
@@ -769,8 +784,6 @@ void label(lv_layer_t* layer, const lv_area_t* o, int32_t x, int32_t y, int32_t 
     d.text = s;
     d.text_local = 1;
     d.align = align;
-    lv_area_t a = {o->x1 + cp_s(x), o->y1 + cp_s(y), o->x1 + cp_s(x + w) - 1,
-                   o->y1 + cp_s(y) + lv_font_get_line_height(f)};
     lv_draw_label(layer, &d, &a);
 }
 
