@@ -481,8 +481,7 @@ lv_obj_t* bounce_button(lv_obj_t* parent, const char* text, lv_event_cb_t cb, vo
     lv_obj_set_style_radius(b, CP_S(6), 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_set_style_bg_color(b, kPanel, 0);
-    lv_obj_set_style_outline_color(b, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, CP_S(2), LV_STATE_FOCUS_KEY);
+    crosspad_gui::nav_focus_ring(b, kHead);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
     lv_obj_t* l = lv_label_create(b);
     lv_obj_set_style_text_color(l, kText, 0);
@@ -769,8 +768,7 @@ lv_obj_t* src_button(lv_obj_t* parent, const char* text, lv_event_cb_t cb, void*
     lv_obj_set_style_radius(b, CP_S(6), 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_set_style_bg_color(b, on ? kAccent : kPanel, 0);
-    lv_obj_set_style_outline_color(b, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, CP_S(2), LV_STATE_FOCUS_KEY);
+    crosspad_gui::nav_focus_ring(b, kHead);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
     lv_obj_t* l = lv_label_create(b);
     lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);
@@ -1075,8 +1073,7 @@ lv_obj_t* scene_button(lv_obj_t* parent, int32_t w, const char* text, lv_event_c
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_set_style_bg_color(b, kPanel, 0);
     lv_obj_set_style_bg_color(b, lv_color_hex(0x2C3239), LV_STATE_PRESSED);
-    lv_obj_set_style_outline_color(b, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, CP_S(2), LV_STATE_FOCUS_KEY);
+    crosspad_gui::nav_focus_ring(b, kHead);
     if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
     lv_obj_t* l = lv_label_create(b);
     lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);

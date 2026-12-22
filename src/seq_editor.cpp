@@ -402,8 +402,7 @@ lv_obj_t* button(lv_obj_t* parent, int32_t x, int32_t y, int32_t w, int32_t h, l
     lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_user_data(b, ud);
     lv_obj_add_event_cb(b, on_btn, LV_EVENT_CLICKED, nullptr);
-    lv_obj_set_style_outline_color(b, lv_color_white(), LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, CP_S(2), LV_STATE_FOCUS_KEY);
+    crosspad_gui::nav_focus_ring(b, lv_color_white());
     if (group) lv_group_add_obj(group, b);
     return b;
 }
@@ -1230,11 +1229,10 @@ void pop_value_row(lv_obj_t* panel, const char* key, const char* val, int idM, i
     lv_obj_set_style_bg_color(v, C_BG, 0);
     lv_obj_set_style_bg_opa(v, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(v, CP_S(6), 0);
-    lv_obj_set_style_border_color(v, lv_color_white(), 0);
+    lv_obj_set_style_border_color(v, crosspad_gui::kNavPicked, 0);
     lv_obj_set_style_border_width(v, CP_S(2), 0);
-    lv_obj_set_style_border_color(v, C_LIME, LV_STATE_EDITED);
-    lv_obj_set_style_outline_color(v, lv_color_white(), LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(v, CP_S(2), LV_STATE_FOCUS_KEY);
+    crosspad_gui::nav_focus_ring(v, lv_color_white());
+    lv_obj_set_style_outline_color(v, C_LIME, static_cast<uint32_t>(LV_STATE_FOCUS_KEY) | LV_STATE_EDITED);
     lv_obj_remove_flag(v, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_user_data(v, UD(idVal, 0));
     lv_obj_add_event_cb(v, value_key, LV_EVENT_KEY, nullptr);
