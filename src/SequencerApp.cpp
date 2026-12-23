@@ -1274,7 +1274,7 @@ void place(crosspad_gui::Place& p)
         p.flag(armed);
         p.num(levels, 0, (int)crosspad::PadLevels::Pitch);
     } else if (window == WIN_BOUNCE) {
-        p.num(stage, ASKING, ENDED + BOUNCE_REFUSED);
+        p.num(stage, ASKING, ENDED + (int)BOUNCE_REFUSED);
         p.num(bScene, 0, 31);
         if (stage != ASKING) {
             p.num(bTrack, 0, crosspad::AudioSong::kTracks - 1);
