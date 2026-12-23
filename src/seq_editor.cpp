@@ -40,6 +40,7 @@
 #include "crosspad/transport/SongTransport.hpp"
 #include "crosspad/transport/Transport.hpp"
 #include "crosspad-gui/components/transport_bar.h"
+#include "crosspad-gui/twin/app_feed.h"
 #include "crosspad-gui/design/cp_design.h"
 #include "crosspad-gui/widgets/gui_helpers.h"
 
@@ -126,6 +127,7 @@ const uint8_t     SW_SAMPLER[7] = {50, 54, 58, 62, 66, 70, 75};
 const uint8_t     SW_ENGINE[7]  = {0, 16, 32, 48, 67, 80, 100};
 
 enum { POP_NONE, POP_TEMPO, POP_SWING };
+static_assert(POP_TEMPO == POP_TEMPO_PLACE, "what the place says");
 enum { VIEW_GRID, VIEW_STEP, VIEW_PAD, VIEW_COUNT };
 
 /* The app's height under the shared transport bar, and the editor's under
@@ -1738,6 +1740,25 @@ void on_btn(lv_event_t* e)
     request_rebuild();
 }
 
+/* In a view the pattern's file and the CrossPad's settings can land after a
+ * window was built from the old ones, and a window is built only on a key:
+ * what it shows, so a change is seen. */
+uint32_t s_popStamp = 0;
+uint32_t popup_stamp()
+{
+    auto* sq = seq();
+    if (!sq || S.popup == POP_NONE) return 0;
+    uint32_t h = 2166136261u;
+    const uint32_t shown[] = {(uint32_t)S.popup, (uint32_t)loop_bars(), (uint32_t)in_track(), (uint32_t)sq->getSwing(),
+        (uint32_t)sq->getSwingPerBeat(), (uint32_t)sq->getSwingPads(), (uint32_t)sq->getQuantization(),
+        (uint32_t)sq->getQuantizeStrength(), (uint32_t)crosspad::transportCountInBars(), (uint32_t)crosspad::transportClick(),
+        (uint32_t)crosspad::transportClickSound(), (uint32_t)(crosspad::transportClickLevel() * 100),
+        (uint32_t)(sq->getBpm() * 10), (uint32_t)tempo_from_host()};
+    for (uint32_t v : shown) h = (h ^ v) * 16777619u;
+    for (const char* c = s_laneName[S.lane]; *c; ++c) h = (h ^ (uint8_t)*c) * 16777619u;
+    return h;
+}
+
 void refresh_names()
 {
     bool changed = false;
@@ -1769,6 +1790,104 @@ void invalidate_head(int32_t x)
 }
 
 }  // namespace
+
+// ── where the editor is ────────────────────────────────────────────────────
+
+EditorPlace::EditorPlace(crosspad_gui::Place& p)
+{
+    /* Following the playhead, the bar on show moves by itself: not said. */
+    bar = S.follow && playhead() >= 0 ? -1 : S.bar;
+    lane = S.lane;
+    rel = (int)(((S.selT % TBAR) + TBAR) % TBAR);
+    res = S.res;
+    scope = S.scope;
+    view = S.view;
+    popup = S.popup;
+    rep = S.rep;
+    follow = S.follow;
+    edit = S.edit;
+    rackPage = S.rackPage != 0;
+    repOpen = S.repOpen;
+    tapped = S.ntaps > 0;
+    clip = s_clipValid;
+    clipBar = s_clipValid ? s_clipBar : 0;
+    p.num(bar, -1, 7);
+    p.num(lane, 0, NL - 1);
+    p.num(rel, 0, TBAR - 1);
+    p.flag(follow);
+    p.num(res, 0, kRes - 1);
+    p.flag(edit);
+    p.num(scope, 0, 2);
+    p.num(view, 0, VIEW_COUNT - 1);
+    p.flag(rackPage);
+    p.num(popup, POP_NONE, POP_SWING);
+    p.flag(repOpen);
+    p.num(rep, 0, 7);
+    p.flag(tapped);
+    p.flag(clip);
+    p.num(clipBar, 0, 7);
+    /* Mute and solo come by no other way: not in the sequence's file. */
+    muted = 0;
+    solo = -1;
+    if (auto* sq = seq()) {
+        for (int i = 0; i < NL; ++i) if (sq->isPadMuted((uint8_t)i)) muted |= 1 << i;
+        if (sq->getSoloPad() < NL) solo = sq->getSoloPad();
+    }
+    p.num(muted, 0, 0xFFFF);
+    p.num(solo, -1, NL - 1);
+}
+
+void EditorPlace::show(crosspad_gui::Place& p) const
+{
+    auto* sq = seq();
+    if (!s_root || !sq) return;
+    snapshot();
+    for (int i = 0; i < NL; ++i) {
+        const bool m = (muted >> i) & 1;
+        if (m != sq->isPadMuted((uint8_t)i)) { sq->setPadMuted((uint8_t)i, m); request_rebuild(); }
+    }
+    const uint8_t s = solo < 0 ? crosspad::SequencerLimits::NO_SOLO : (uint8_t)solo;
+    if (s != sq->getSoloPad()) { sq->setSoloPad(s); request_rebuild(); }
+    int b = bar >= 0 ? bar : S.bar;
+    if (b >= loop_bars()) { b = S.bar < loop_bars() ? S.bar : 0; p.later(); }   // the scene is on its way
+    const int32_t t = b * TBAR + rel;
+    const bool moved = b != S.bar || lane != S.lane || t != S.selT || follow != S.follow || res != S.res ||
+                       edit != S.edit || scope != S.scope || view != S.view || rackPage != (S.rackPage != 0) ||
+                       repOpen != S.repOpen || rep != S.rep || tapped != (S.ntaps > 0) || popup != S.popup;
+    S.bar = b;
+    S.lane = lane;
+    S.selT = t;
+    S.follow = follow;
+    S.res = res;
+    S.edit = edit;
+    S.scope = scope;
+    S.view = view;
+    S.rackPage = rackPage;
+    S.repOpen = repOpen;
+    if (rep != S.rep) {
+        S.rep = rep;
+        sq->setNoteRepeat((crosspad::NoteRepeat)rep);
+    }
+    if (!tapped) S.ntaps = 0;
+    else if (!S.ntaps) { S.ntaps = 1; S.taps[0] = lv_tick_get(); }
+    /* At once: a window opened after this one takes the encoder over it. */
+    if (popup != S.popup) {
+        S.popup = popup;
+        build_popup();
+    }
+    /* The bar BAR holds, taken again from the notes as they are. */
+    if (clip != s_clipValid || (clip && clipBar != s_clipBar)) {
+        s_clipValid = clip;
+        s_clipBar = clipBar;
+        s_clipCount = 0;
+        for (uint16_t i = 0; clip && i < s_noteCount; ++i) {
+            const Note& n = s_notes[i];
+            if (in_bar(n.t, clipBar)) s_clip[s_clipCount++] = {n.t - clipBar * TBAR, n.len, n.pad, n.vel};
+        }
+        request_rebuild();
+    }
+    if (moved) request_rebuild();
+}
 
 // ── the screen ─────────────────────────────────────────────────────────────
 
@@ -1878,6 +1997,11 @@ void editor_tick()
         s_hitStamp = stamp;
         focus_pad_note((int)(stamp & 0xF), ph);
         full = true;
+    }
+
+    if (crosspad_gui::app_feed::following()) {
+        const uint32_t stamp = popup_stamp();
+        if (stamp != s_popStamp) { s_popStamp = stamp; S.dirty = true; }
     }
 
     if (S.dirty) {

@@ -56,6 +56,7 @@
 #include "crosspad-gui/components/transport_bar.h"
 #include "crosspad-gui/components/ui_toast.h"
 #include "crosspad-gui/platform/IGuiPlatform.h"
+#include "crosspad-gui/twin/app_feed.h"
 #include "crosspad-gui/widgets/gui_helpers.h"
 
 #include "lvgl.h"
@@ -144,6 +145,10 @@ lv_obj_t* s_bounceBar = nullptr;
 lv_obj_t* s_bounceBtn = nullptr;     // Cancel while running, OK after
 bool      s_bouncing = false;
 lv_group_t* s_bounceGroup = nullptr;
+enum BounceEnd : uint8_t { BOUNCE_DONE, BOUNCE_FAILED, BOUNCE_REFUSED };
+BounceEnd   s_bounceEnd = BOUNCE_DONE;   ///< how it ended, once it has
+uint8_t     s_bounceScene = 0, s_bounceTrack = 0;
+std::string s_bounceFile, s_bounceError;
 
 /* SRC: what the pads play, and the window that picks it. */
 lv_obj_t* s_srcLabel = nullptr;         ///< SRC's text in the scene window: KIT, or the instrument
@@ -491,15 +496,11 @@ lv_obj_t* bounce_button(lv_obj_t* parent, const char* text, lv_event_cb_t cb, vo
     return b;
 }
 
-/// Where the take is going, then how far it got.
-void bounce_track_cb(lv_event_t* e)
+/// The window once a track is picked: what goes where, the bar, Cancel.
+void bounce_show(uint8_t scene, uint8_t track)
 {
-    auto* se = songs();
-    auto* sq = seq();
-    if (!se || !sq || !s_bounceBox) return;
-    const uint8_t track = (uint8_t)(intptr_t)lv_event_get_user_data(e);
-    const uint8_t scene = sq->getActiveScene();
-
+    s_bounceScene = scene;
+    s_bounceTrack = track;
     lv_obj_clean(s_bounceBox);
     if (s_bounceGroup) lv_group_remove_all_objs(s_bounceGroup);
     s_bounceText = lv_label_create(s_bounceBox);
@@ -515,16 +516,44 @@ void bounce_track_cb(lv_event_t* e)
     lv_obj_set_style_bg_color(s_bounceBar, kRec, LV_PART_INDICATOR);
     s_bounceBtn = bounce_button(s_bounceBox, "Cancel", bounce_close_cb, nullptr);
     if (s_bounceGroup) lv_group_focus_obj(s_bounceBtn);
+}
+
+/// How it ended, in place of how far it got.
+void bounce_end(BounceEnd how, const std::string& file, const std::string& error)
+{
+    s_bouncing = false;
+    s_bounceEnd = how;
+    s_bounceFile = file;
+    s_bounceError = error;
+    if (how == BOUNCE_DONE) {
+        lv_bar_set_value(s_bounceBar, 1000, LV_ANIM_OFF);
+        lv_obj_set_style_bg_color(s_bounceBar, kPlay, LV_PART_INDICATOR);
+        set_text_fmt(s_bounceText, "Done: %s is on its track in Arrange.%s%s", file.c_str(),
+                              error.empty() ? "" : "\nNote: ", error.c_str());
+    } else if (how == BOUNCE_FAILED) {
+        set_text_fmt(s_bounceText, "Bounce failed: %s", error.c_str());
+    } else {
+        lv_label_set_text(s_bounceText, "Could not start: a bounce or the song is already running.");
+    }
+    lv_label_set_text(lv_obj_get_child(s_bounceBtn, 0), "OK");
+}
+
+/// Where the take is going, then how far it got.
+void bounce_track_cb(lv_event_t* e)
+{
+    auto* se = songs();
+    auto* sq = seq();
+    if (!se || !sq || !s_bounceBox) return;
+    const uint8_t track = (uint8_t)(intptr_t)lv_event_get_user_data(e);
+    const uint8_t scene = sq->getActiveScene();
+    bounce_show(scene, track);
 
     /* The take needs a ring in PSRAM, and PSRAM is what the UI runs out of.
      * Decoded icons are the part of it that costs nothing to give back: they
      * are read again the next time they are drawn. */
     lv_image_cache_drop(nullptr);
     s_bouncing = se->bounceScene(scene, track);
-    if (!s_bouncing) {
-        lv_label_set_text(s_bounceText, "Could not start: a bounce or the song is already running.");
-        lv_label_set_text(lv_obj_get_child(s_bounceBtn, 0), "OK");
-    }
+    if (!s_bouncing) bounce_end(BOUNCE_REFUSED, "", "");
 }
 
 void bounce_progress()
@@ -536,16 +565,7 @@ void bounce_progress()
         lv_bar_set_value(s_bounceBar, (int32_t)((uint64_t)st.framesDone * 1000 / st.framesTotal), LV_ANIM_OFF);
     }
     if (st.state == crosspad::BounceState::Running) return;
-    s_bouncing = false;
-    if (st.state == crosspad::BounceState::Done) {
-        lv_bar_set_value(s_bounceBar, 1000, LV_ANIM_OFF);
-        lv_obj_set_style_bg_color(s_bounceBar, kPlay, LV_PART_INDICATOR);
-        set_text_fmt(s_bounceText, "Done: %s is on its track in Arrange.%s%s", st.file.c_str(),
-                              st.error.empty() ? "" : "\nNote: ", st.error.c_str());
-    } else {
-        set_text_fmt(s_bounceText, "Bounce failed: %s", st.error.c_str());
-    }
-    lv_label_set_text(lv_obj_get_child(s_bounceBtn, 0), "OK");
+    bounce_end(st.state == crosspad::BounceState::Done ? BOUNCE_DONE : BOUNCE_FAILED, st.file, st.error);
 }
 
 // ── 16 LEVELS: the Sampler's, from here ────────────────────────────────────
@@ -928,6 +948,7 @@ void bounce_cb(lv_event_t*)
     lv_obj_set_style_pad_row(s_bounceBox, CP_S(5), 0);
     lv_obj_set_flex_flow(s_bounceBox, LV_FLEX_FLOW_COLUMN);
     s_bounceGroup = crosspad_gui::nav_group_open();
+    s_bounceScene = sq->getActiveScene();
 
     std::string project;
     int offered = 0;   // the tracks in use and the next free one, never fewer than four
@@ -1175,6 +1196,181 @@ void scene_window_build()
     lv_group_focus_obj(in_track() ? s_eraseBtn : s_sceneKeys[1]);
 }
 
+// ── where the app is, for a computer that shows this CrossPad ──────────────
+
+/// Arrange's block this screen is, or none. False when the song is not here yet.
+bool show_track(bool held, int track, uint32_t bar, uint8_t scene, crosspad::SeqSource source)
+{
+    crosspad::ArrangeFocus& f = crosspad::arrangeFocus();
+    if (held == in_track() &&
+        (!held || (f.track == track && f.bar == bar && f.scene == scene && f.source == source))) return true;
+    auto* se = songs();
+    auto* sq = seq();
+    if (!se || !sq) return false;
+    scene_window_close();                  // its title and keys say which it is
+    if (!held) {
+        se->closeSeqEdit();
+        f.clear();
+    } else {
+        f.clear();
+        f.track  = track;
+        f.seq    = true;
+        f.source = source;
+        f.scene  = scene;
+        f.bar    = bar;
+        if (!se->openSeqEdit((uint8_t)track, bar, scene)) { f.clear(); return false; }
+        sq->selectScene(scene);
+    }
+    editor_refresh();
+    return true;
+}
+
+void place(crosspad_gui::Place& p)
+{
+    enum Window { WIN_NONE, WIN_SCENE, WIN_SRC, WIN_BOUNCE };
+    enum Stage { ASKING, RUNNING, ENDED };      // ENDED + BounceEnd
+
+    const EditorPlace editor(p);
+
+    const crosspad::ArrangeFocus& f = crosspad::arrangeFocus();
+    bool held = in_track();
+    int track = held ? f.track : 0, scene = held ? f.scene : 0, source = held ? (int)f.source : 0;
+    uint32_t bar = held ? f.bar : 0;
+    p.flag(held);
+    if (held) {
+        p.num(track, 0, crosspad::AudioSong::kTracks - 1);
+        p.num(bar, 0, 16383);
+        p.num(scene, 0, 31);
+        p.num(source, 0, (int)crosspad::SeqSource::Pitch);
+    }
+
+    /* The instrument by its folder in the library; the notes the pads have, as
+     * Pitch Play left them, name the lanes and the range in SRC. */
+    bool inst = s_src == Src::Inst;
+    std::string folder, name = s_instName;
+    if (inst) {
+        const size_t end = s_instPath.find_last_of('/');
+        const size_t from = end == std::string::npos || !end ? std::string::npos : s_instPath.find_last_of('/', end - 1);
+        if (from != std::string::npos) folder = s_instPath.substr(from + 1, end - from - 1);
+    }
+    int window = s_sceneWin ? WIN_SCENE : s_srcBox ? WIN_SRC : s_bounceBox ? WIN_BOUNCE : WIN_NONE;
+    p.flag(inst);
+    if (inst) {
+        p.text(folder, 38);
+        p.text(name, 22);
+    }
+    p.num(window, WIN_NONE, WIN_BOUNCE);
+    uint8_t map[kSeqPads];
+    std::memcpy(map, s_ps.padMidiMap, sizeof(map));
+    if (inst || window == WIN_SRC) for (uint8_t& note : map) p.num(note, 0, 127);
+
+    bool armed = s_clearArmed;
+    auto* perf = pad_performance();
+    int levels = perf ? (int)perf->levels() : 0;
+    int stage = !s_bounceText ? ASKING : s_bouncing ? RUNNING : ENDED + (int)s_bounceEnd;
+    int bScene = s_bounceScene, bTrack = s_bounceTrack;
+    std::string file = s_bounceFile, error = s_bounceError;
+    if (window == WIN_SCENE) {
+        p.flag(armed);
+        p.num(levels, 0, (int)crosspad::PadLevels::Pitch);
+    } else if (window == WIN_BOUNCE) {
+        p.num(stage, ASKING, ENDED + BOUNCE_REFUSED);
+        p.num(bScene, 0, 31);
+        if (stage != ASKING) {
+            p.num(bTrack, 0, crosspad::AudioSong::kTracks - 1);
+            p.text(file, 24);
+            p.text(error, 30);
+        }
+    }
+    /* The settings the Tempo window and PRE show: in no file the view has. */
+    auto* sq = seq();
+    const bool settings = sq && (window == WIN_SCENE || editor.popup == POP_TEMPO_PLACE);
+    int quant = 0, strength = 0, countIn = 0, sound = 0, level = 0;
+    if (settings) {
+        quant = (int)sq->getQuantization();
+        strength = sq->getQuantizeStrength();
+        countIn = crosspad::transportCountInBars();
+        sound = (int)crosspad::transportClickSound();
+        level = (int)std::lround(crosspad::transportClickLevel() * 100);
+        p.num(quant, 0, (int)crosspad::Quantization::Off);
+        p.num(strength, 0, 100);
+        p.num(countIn, 0, 2);
+        p.num(sound, 0, (int)crosspad::ClickSound::Count - 1);
+        p.num(level, 0, 100);
+    }
+    if (!p.arrived()) return;
+
+    /* What is open and should not be goes first: the encoder is its. */
+    if (window != WIN_SCENE) scene_window_close();
+    if (window != WIN_SRC) src_close();
+    if (window != WIN_BOUNCE) bounce_close();
+
+    if (!show_track(held, track, bar, (uint8_t)scene, (crosspad::SeqSource)source)) p.later();
+
+    auto* host = inst_host();
+    if (!inst) {
+        if (s_src == Src::Inst) src_to_kit();
+    } else if (host && !folder.empty() && folder != ".." && folder.find_first_of("/\\:") == std::string::npos) {
+        const std::string path = host->libraryRoot() + "/" + folder + "/" + crosspad::IInstrumentHost::kFileName;
+        if (s_src != Src::Inst || s_instPath != path) {
+            src_to_inst(path, name);
+            if (s_src != Src::Inst) p.later();
+        }
+    }
+    if ((inst || window == WIN_SRC) && std::memcmp(map, s_ps.padMidiMap, sizeof(map)) != 0) {
+        std::memcpy(s_ps.padMidiMap, map, sizeof(map));
+        s_playGen = crosspad::instrumentPlayState().generation;
+        src_fill();
+        editor_refresh();
+    }
+
+    if (settings) {
+        /* Its values are not all in a row: a known one only. */
+        if (quant != (int)sq->getQuantization() &&
+            (quant <= (int)crosspad::Quantization::SixteenthTriplet || quant == (int)crosspad::Quantization::Off))
+            sq->setQuantization((crosspad::Quantization)quant);
+        if (strength != sq->getQuantizeStrength()) sq->setQuantizeStrength((uint8_t)strength);
+        /* Not transportSetCountInBars(): that saves it. */
+        if (countIn != crosspad::transportCountInBars()) {
+            if (countIn) sq->setCountInBars((uint8_t)countIn);
+            sq->setCountIn(countIn != 0);
+        }
+        if (sound != (int)crosspad::transportClickSound()) sq->setClickSound((crosspad::ClickSound)sound);
+        if (level != (int)std::lround(crosspad::transportClickLevel() * 100)) sq->setClickLevel(level / 100.0f);
+    }
+
+    editor.show(p);
+
+    if (window == WIN_SCENE) {
+        scene_window_open();
+        if (perf && (int)perf->levels() != levels) perf->setLevels((crosspad::PadLevels)levels);
+        if (armed != s_clearArmed) {
+            s_clearArmed = armed;
+            s_clearArmedAt = lv_tick_get();
+        }
+        sync_ui();
+    } else if (window == WIN_SRC) {
+        if (!s_srcBox) src_cb(nullptr);
+    } else if (window == WIN_BOUNCE) {
+        /* The window only: the take is the CrossPad's. */
+        if (s_bounceBox && stage == ASKING && s_bounceText) bounce_close();
+        if (!s_bounceBox) bounce_cb(nullptr);
+        if (!s_bounceBox) { p.later(); return; }
+        if (stage == ASKING) {
+            if (bScene == s_bounceScene) return;
+            bounce_close();                    // asked about another scene
+            if (sq && sq->getActiveScene() == bScene) bounce_cb(nullptr);
+            else p.later();                    // the scene is on its way
+            return;
+        }
+        const bool ended = s_bounceText && !s_bouncing;
+        if (!s_bounceText || bScene != s_bounceScene || bTrack != s_bounceTrack || (ended && stage == RUNNING))
+            bounce_show((uint8_t)bScene, (uint8_t)bTrack);
+        if (stage == RUNNING) s_bouncing = true;
+        else bounce_end((BounceEnd)(stage - ENDED), file, error);
+    }
+}
+
 }  // namespace
 
 crosspad::SequencerController* seq()
@@ -1268,7 +1464,8 @@ void tick_cb(lv_timer_t*)
     if (in_track()) {
         if (auto* se = songs()) se->syncSeqEdit();
     }
-    if (s_bouncing) bounce_progress();
+    /* A view is told how the CrossPad's bounce stands (place()). */
+    if (s_bouncing && !crosspad_gui::app_feed::following()) bounce_progress();
     src_poll();
     sync_ui();
     editor_tick();
@@ -1316,6 +1513,7 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
     seq_rebuild_pads();
 
     editor_create(s_root);
+    crosspad_gui::Place::set(place);
 
     s_timer = lv_timer_create(tick_cb, kTickMs, nullptr);
 
@@ -1341,6 +1539,7 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
 
 void Sequencer_destroy(lv_obj_t* root)
 {
+    crosspad_gui::Place::clear(place);
     if (s_timer) {
         lv_timer_delete(s_timer);
         s_timer = nullptr;
