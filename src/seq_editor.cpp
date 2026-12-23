@@ -1653,7 +1653,7 @@ void on_btn(lv_event_t* e)
         case ID_MODE: S.edit = !S.edit; break;
         case ID_TEMPO: S.popup = POP_TEMPO; S.repOpen = false; break;
         case ID_GRIDRES:
-            S.res = (S.res + 1) % 3;
+            S.res = (S.res + 1) % kRes;
             S.selT = snap_t(S.selT);
             break;
         case ID_SWING: S.popup = POP_SWING; S.repOpen = false; break;
