@@ -48,6 +48,7 @@ GPL-3.0-or-later — see [LICENSE](LICENSE).
 
 ## Changelog
 
+- **0.18.0**: `CrossPad --follow` on the computer shows this app where the CrossPad has it, also when it is opened late
 - **0.17.0**: sharp at any window size on the PC simulator (`--hires`)
 - **0.16.0**: under the shared transport bar again, PAD view for the encoder, a pad hit selects its note, triplet grids
 - **0.15.0**: new Sequencer screen with its own transport row
