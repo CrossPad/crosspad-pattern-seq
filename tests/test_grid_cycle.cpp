@@ -3,6 +3,7 @@
 // many times as the grid has resolutions, the key shows each of them once and
 // is back where it opened, and the bar's cell count follows it.
 // Built by CMakeLists.txt. Exit 0 = passed.
+#include "crosspad-gui/twin/place.h"
 #include "seq_internal.h"
 
 #include "crosspad-gui/components/transport_bar.h"
@@ -137,6 +138,8 @@ lv_indev_t* encoder() { return g_encoder; }
 /* ── crosspad-gui's nav_group asks these two; no shared bar and no platform here ── */
 namespace crosspad_gui {
 bool transportbar_owns(const lv_obj_t*) { return false; }
+namespace app_feed { bool following() { return false; } }
+int32_t Place::number(int32_t v, int32_t, int32_t) { return v; }
 IGuiPlatform* guiPlatformOrNull() { return nullptr; }
 }  // namespace crosspad_gui
 
