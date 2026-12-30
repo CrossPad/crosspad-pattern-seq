@@ -1,12 +1,13 @@
 # Host test for the Sequencer's screen, no board. Build and run:
 #   cmake -S tests -B tests/build && cmake --build tests/build && ctest --test-dir tests/build
-# seq_hold_test: seq_editor.cpp on LVGL with a buffer for a display, a scripted
-# finger and encoder, and crosspad-core's own pattern sequencer and transport:
-# what a tap and a hold of the green row's keys do.
+# seq_grid_cycle_test: seq_editor.cpp on LVGL with a buffer for a display and a
+# scripted finger, over crosspad-core's own pattern sequencer and transport:
+# the GRID key goes through every resolution of its table.
+# seq_hold_test: what a tap and a hold of the green row's keys do.
 # By default LVGL, crosspad-core and crosspad-gui are the ones of the platform
 # checkout this repo is a component of (components/crosspad-sequencer); else
 # pass -DLVGL_DIR=<path> -DCROSSPAD_CORE_DIR=<path> -DCROSSPAD_GUI_DIR=<path>.
-# LVGL alone is fetched when it is not there.
+# LVGL and ArduinoJson are fetched when they are not there.
 
 cmake_minimum_required(VERSION 3.14)
 project(crosspad-sequencer-tests C CXX)
@@ -66,16 +67,24 @@ target_include_directories(seq_test_core PUBLIC ${CROSSPAD_CORE_DIR}/include ${A
 target_compile_definitions(seq_test_core PUBLIC USE_LVGL=1)
 target_compile_options(seq_test_core PRIVATE -O1 -w)
 
-add_executable(seq_hold_test
-    test_hold.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/seq_editor.cpp
-    ${CROSSPAD_GUI_DIR}/src/design/cp_font_body_8.c
-    ${CROSSPAD_GUI_DIR}/src/widgets/gui_helpers.cpp
-)
-target_include_directories(seq_hold_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src
-    ${CMAKE_CURRENT_SOURCE_DIR}/../include
-    ${CROSSPAD_GUI_DIR}/include)
-target_compile_options(seq_hold_test PRIVATE -Wall -Wextra -O1)
-target_link_libraries(seq_hold_test PRIVATE seq_test_core seq_test_lvgl)
-add_test(NAME seq_hold_test COMMAND seq_hold_test)
+# One program a test, each with the screen itself and what it uses of crosspad-gui.
+function(seq_screen_test name source)
+    add_executable(${name}
+        ${source}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/seq_editor.cpp
+        ${CROSSPAD_GUI_DIR}/src/design/cp_font_body_8.c
+        ${CROSSPAD_GUI_DIR}/src/design/cp_scale.c
+        ${CROSSPAD_GUI_DIR}/src/components/nav_group.cpp
+        ${CROSSPAD_GUI_DIR}/src/widgets/gui_helpers.cpp
+    )
+    target_include_directories(${name} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CROSSPAD_GUI_DIR}/include)
+    target_compile_options(${name} PRIVATE -Wall -Wextra -O1)
+    target_link_libraries(${name} PRIVATE seq_test_core seq_test_lvgl)
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+seq_screen_test(seq_grid_cycle_test test_grid_cycle.cpp)
+seq_screen_test(seq_hold_test test_hold.cpp)

@@ -20,6 +20,8 @@
  */
 
 #include "crosspad-sequencer/SequencerApp.hpp"
+#include "crosspad-gui/design/cp_scale.h"
+#include "crosspad-gui/components/nav_group.h"
 #include "seq_internal.h"
 
 // `class App` lives in a different header per platform, but both derive from
@@ -54,6 +56,7 @@
 #include "crosspad-gui/components/transport_bar.h"
 #include "crosspad-gui/components/ui_toast.h"
 #include "crosspad-gui/platform/IGuiPlatform.h"
+#include "crosspad-gui/twin/app_feed.h"
 #include "crosspad-gui/widgets/gui_helpers.h"
 
 #include "lvgl.h"
@@ -115,7 +118,7 @@ const lv_color_t kHead   = lv_color_hex(0xFFFFFF);
 
 lv_obj_t* s_root = nullptr;
 lv_timer_t* s_timer = nullptr;
-lv_group_t* s_encGroup = nullptr;         ///< the screen's; null without an encoder
+lv_group_t* s_encGroup = nullptr;         ///< the screen's
 /* Subscribed on the first open and kept: the clock publishes only changes, so
  * a screen opened while the host already drives must find the flag current. */
 crosspad::SubscriptionHandle s_tempoSub = nullptr;
@@ -142,6 +145,10 @@ lv_obj_t* s_bounceBar = nullptr;
 lv_obj_t* s_bounceBtn = nullptr;     // Cancel while running, OK after
 bool      s_bouncing = false;
 lv_group_t* s_bounceGroup = nullptr;
+enum BounceEnd : uint8_t { BOUNCE_DONE, BOUNCE_FAILED, BOUNCE_REFUSED };
+BounceEnd   s_bounceEnd = BOUNCE_DONE;   ///< how it ended, once it has
+uint8_t     s_bounceScene = 0, s_bounceTrack = 0;
+std::string s_bounceFile, s_bounceError;
 
 /* SRC: what the pads play, and the window that picks it. */
 lv_obj_t* s_srcLabel = nullptr;         ///< SRC's text in the scene window: KIT, or the instrument
@@ -157,11 +164,6 @@ std::vector<std::string> s_srcLib;      ///< instrument folder names
 bool s_srcListing = false;              ///< a folder request of ours is out
 lv_group_t* s_srcGroup = nullptr;
 
-/// The encoder back on the screen's own group, from a window closing.
-void encoder_home()
-{
-    if (lv_indev_t* enc = encoder(); enc && s_encGroup) lv_indev_set_group(enc, s_encGroup);
-}
 // ── what the pads play, and so what a take records ─────────────────────────
 
 /* The Sequencer has no sound of its own: it records whatever the pads make,
@@ -462,9 +464,7 @@ void sync_cb(lv_event_t*)
 void bounce_close()
 {
     if (!s_bounceBox) return;
-    encoder_home();
-    lv_group_delete_deferred(s_bounceGroup);          // its OK/Cancel click is still being read
-    s_bounceGroup = nullptr;
+    crosspad_gui::nav_group_close(s_bounceGroup);
     lv_obj_delete_async(s_bounceBox);
     s_bounceBox = s_bounceText = s_bounceBar = s_bounceBtn = nullptr;
     s_bouncing = false;
@@ -482,12 +482,11 @@ void bounce_close_cb(lv_event_t*)
 lv_obj_t* bounce_button(lv_obj_t* parent, const char* text, lv_event_cb_t cb, void* ud)
 {
     lv_obj_t* b = lv_button_create(parent);
-    lv_obj_set_size(b, LV_PCT(100), 26);
-    lv_obj_set_style_radius(b, 6, 0);
+    lv_obj_set_size(b, LV_PCT(100), CP_S(26));
+    lv_obj_set_style_radius(b, CP_S(6), 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_set_style_bg_color(b, kPanel, 0);
-    lv_obj_set_style_outline_color(b, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
+    crosspad_gui::nav_focus_ring(b, kHead);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
     lv_obj_t* l = lv_label_create(b);
     lv_obj_set_style_text_color(l, kText, 0);
@@ -495,6 +494,48 @@ lv_obj_t* bounce_button(lv_obj_t* parent, const char* text, lv_event_cb_t cb, vo
     lv_obj_center(l);
     if (s_bounceGroup) lv_group_add_obj(s_bounceGroup, b);
     return b;
+}
+
+/// The window once a track is picked: what goes where, the bar, Cancel.
+void bounce_show(uint8_t scene, uint8_t track)
+{
+    s_bounceScene = scene;
+    s_bounceTrack = track;
+    lv_obj_clean(s_bounceBox);
+    if (s_bounceGroup) lv_group_remove_all_objs(s_bounceGroup);
+    s_bounceText = lv_label_create(s_bounceBox);
+    lv_obj_set_style_text_color(s_bounceText, kText, 0);
+    lv_obj_set_width(s_bounceText, LV_PCT(100));
+    lv_label_set_long_mode(s_bounceText, LV_LABEL_LONG_WRAP);
+    set_text_fmt(s_bounceText, "Bouncing Seq %u to track %u...",
+                          (unsigned)(scene + 1), (unsigned)(track + 1));
+    s_bounceBar = lv_bar_create(s_bounceBox);
+    lv_obj_set_size(s_bounceBar, LV_PCT(100), CP_S(10));
+    lv_bar_set_range(s_bounceBar, 0, 1000);
+    lv_obj_set_style_bg_color(s_bounceBar, kPanel, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_bounceBar, kRec, LV_PART_INDICATOR);
+    s_bounceBtn = bounce_button(s_bounceBox, "Cancel", bounce_close_cb, nullptr);
+    if (s_bounceGroup) lv_group_focus_obj(s_bounceBtn);
+}
+
+/// How it ended, in place of how far it got.
+void bounce_end(BounceEnd how, const std::string& file, const std::string& error)
+{
+    s_bouncing = false;
+    s_bounceEnd = how;
+    s_bounceFile = file;
+    s_bounceError = error;
+    if (how == BOUNCE_DONE) {
+        lv_bar_set_value(s_bounceBar, 1000, LV_ANIM_OFF);
+        lv_obj_set_style_bg_color(s_bounceBar, kPlay, LV_PART_INDICATOR);
+        set_text_fmt(s_bounceText, "Done: %s is on its track in Arrange.%s%s", file.c_str(),
+                              error.empty() ? "" : "\nNote: ", error.c_str());
+    } else if (how == BOUNCE_FAILED) {
+        set_text_fmt(s_bounceText, "Bounce failed: %s", error.c_str());
+    } else {
+        lv_label_set_text(s_bounceText, "Could not start: a bounce or the song is already running.");
+    }
+    lv_label_set_text(lv_obj_get_child(s_bounceBtn, 0), "OK");
 }
 
 /// Where the take is going, then how far it got.
@@ -505,32 +546,14 @@ void bounce_track_cb(lv_event_t* e)
     if (!se || !sq || !s_bounceBox) return;
     const uint8_t track = (uint8_t)(intptr_t)lv_event_get_user_data(e);
     const uint8_t scene = sq->getActiveScene();
-
-    lv_obj_clean(s_bounceBox);
-    if (s_bounceGroup) lv_group_remove_all_objs(s_bounceGroup);
-    s_bounceText = lv_label_create(s_bounceBox);
-    lv_obj_set_style_text_color(s_bounceText, kText, 0);
-    lv_obj_set_width(s_bounceText, LV_PCT(100));
-    lv_label_set_long_mode(s_bounceText, LV_LABEL_LONG_WRAP);
-    set_text_fmt(s_bounceText, "Bouncing Seq %u to track %u...",
-                          (unsigned)(scene + 1), (unsigned)(track + 1));
-    s_bounceBar = lv_bar_create(s_bounceBox);
-    lv_obj_set_size(s_bounceBar, LV_PCT(100), 10);
-    lv_bar_set_range(s_bounceBar, 0, 1000);
-    lv_obj_set_style_bg_color(s_bounceBar, kPanel, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(s_bounceBar, kRec, LV_PART_INDICATOR);
-    s_bounceBtn = bounce_button(s_bounceBox, "Cancel", bounce_close_cb, nullptr);
-    if (s_bounceGroup) lv_group_focus_obj(s_bounceBtn);
+    bounce_show(scene, track);
 
     /* The take needs a ring in PSRAM, and PSRAM is what the UI runs out of.
      * Decoded icons are the part of it that costs nothing to give back: they
      * are read again the next time they are drawn. */
     lv_image_cache_drop(nullptr);
     s_bouncing = se->bounceScene(scene, track);
-    if (!s_bouncing) {
-        lv_label_set_text(s_bounceText, "Could not start: a bounce or the song is already running.");
-        lv_label_set_text(lv_obj_get_child(s_bounceBtn, 0), "OK");
-    }
+    if (!s_bouncing) bounce_end(BOUNCE_REFUSED, "", "");
 }
 
 void bounce_progress()
@@ -542,16 +565,7 @@ void bounce_progress()
         lv_bar_set_value(s_bounceBar, (int32_t)((uint64_t)st.framesDone * 1000 / st.framesTotal), LV_ANIM_OFF);
     }
     if (st.state == crosspad::BounceState::Running) return;
-    s_bouncing = false;
-    if (st.state == crosspad::BounceState::Done) {
-        lv_bar_set_value(s_bounceBar, 1000, LV_ANIM_OFF);
-        lv_obj_set_style_bg_color(s_bounceBar, kPlay, LV_PART_INDICATOR);
-        set_text_fmt(s_bounceText, "Done: %s is on its track in Arrange.%s%s", st.file.c_str(),
-                              st.error.empty() ? "" : "\nNote: ", st.error.c_str());
-    } else {
-        set_text_fmt(s_bounceText, "Bounce failed: %s", st.error.c_str());
-    }
-    lv_label_set_text(lv_obj_get_child(s_bounceBtn, 0), "OK");
+    bounce_end(st.state == crosspad::BounceState::Done ? BOUNCE_DONE : BOUNCE_FAILED, st.file, st.error);
 }
 
 // ── 16 LEVELS: the Sampler's, from here ────────────────────────────────────
@@ -744,9 +758,7 @@ void src_poll()
 void src_close()
 {
     if (!s_srcBox) return;
-    encoder_home();
-    lv_group_delete_deferred(s_srcGroup);   // the click that closed it is still being read
-    s_srcGroup = nullptr;
+    crosspad_gui::nav_group_close(s_srcGroup);
     lv_obj_delete_async(s_srcBox);
     s_srcBox = s_srcList = s_srcNoteLbl = s_srcOctLbl = s_srcChordLbl = nullptr;
     s_srcClose = nullptr;
@@ -772,12 +784,11 @@ void src_pick_cb(lv_event_t* e)
 lv_obj_t* src_button(lv_obj_t* parent, const char* text, lv_event_cb_t cb, void* ud, bool on)
 {
     lv_obj_t* b = lv_button_create(parent);
-    lv_obj_set_size(b, LV_PCT(100), 24);
-    lv_obj_set_style_radius(b, 6, 0);
+    lv_obj_set_size(b, LV_PCT(100), CP_S(24));
+    lv_obj_set_style_radius(b, CP_S(6), 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_set_style_bg_color(b, on ? kAccent : kPanel, 0);
-    lv_obj_set_style_outline_color(b, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
+    crosspad_gui::nav_focus_ring(b, kHead);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
     lv_obj_t* l = lv_label_create(b);
     lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);
@@ -852,13 +863,12 @@ void src_cb(lv_event_t*)
     lv_obj_add_flag(s_srcBox, LV_OBJ_FLAG_FLOATING);
     lv_obj_set_style_bg_color(s_srcBox, kBg, 0);
     lv_obj_set_style_bg_opa(s_srcBox, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(s_srcBox, 8, 0);
-    lv_obj_set_style_pad_row(s_srcBox, 4, 0);
+    lv_obj_set_style_pad_all(s_srcBox, CP_S(8), 0);
+    lv_obj_set_style_pad_row(s_srcBox, CP_S(4), 0);
     lv_obj_set_flex_flow(s_srcBox, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(s_srcBox, LV_OBJ_FLAG_SCROLLABLE);
 
-    s_srcGroup = lv_group_create();
-    if (lv_indev_t* enc = encoder()) lv_indev_set_group(enc, s_srcGroup);
+    s_srcGroup = crosspad_gui::nav_group_open();
 
     lv_obj_t* title = lv_label_create(s_srcBox);
     lv_obj_set_style_text_color(title, kText, 0);
@@ -869,7 +879,7 @@ void src_cb(lv_event_t*)
     lv_obj_set_width(s_srcList, LV_PCT(100));
     lv_obj_set_flex_grow(s_srcList, 1);
     lv_obj_set_flex_flow(s_srcList, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(s_srcList, 3, 0);
+    lv_obj_set_style_pad_row(s_srcList, CP_S(3), 0);
 
     /* What Pitch Play is set to: the pads' range and what a pad makes. Read
      * only, and it used to be two rows of -/+ here. They are gone on purpose:
@@ -902,8 +912,8 @@ void src_cb(lv_event_t*)
     lv_label_set_text(s_srcNoteLbl, "");
 
     lv_obj_t* close = lv_button_create(s_srcBox);
-    lv_obj_set_size(close, LV_PCT(100), 24);
-    lv_obj_set_style_radius(close, 6, 0);
+    lv_obj_set_size(close, LV_PCT(100), CP_S(24));
+    lv_obj_set_style_radius(close, CP_S(6), 0);
     lv_obj_set_style_shadow_width(close, 0, 0);
     lv_obj_set_style_bg_color(close, kPanel, 0);
     s_srcClose = close;
@@ -934,11 +944,11 @@ void bounce_cb(lv_event_t*)
     lv_obj_add_flag(s_bounceBox, LV_OBJ_FLAG_FLOATING);
     lv_obj_set_style_bg_color(s_bounceBox, kBg, 0);
     lv_obj_set_style_bg_opa(s_bounceBox, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(s_bounceBox, 8, 0);
-    lv_obj_set_style_pad_row(s_bounceBox, 5, 0);
+    lv_obj_set_style_pad_all(s_bounceBox, CP_S(8), 0);
+    lv_obj_set_style_pad_row(s_bounceBox, CP_S(5), 0);
     lv_obj_set_flex_flow(s_bounceBox, LV_FLEX_FLOW_COLUMN);
-    s_bounceGroup = lv_group_create();
-    if (lv_indev_t* enc = encoder()) lv_indev_set_group(enc, s_bounceGroup);
+    s_bounceGroup = crosspad_gui::nav_group_open();
+    s_bounceScene = sq->getActiveScene();
 
     std::string project;
     int offered = 0;   // the tracks in use and the next free one, never fewer than four
@@ -962,25 +972,25 @@ void bounce_cb(lv_event_t*)
     lv_obj_remove_style_all(grid);
     lv_obj_set_size(grid, LV_PCT(100), LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
-    lv_obj_set_style_pad_row(grid, 4, 0);
-    lv_obj_set_style_pad_column(grid, 4, 0);
+    lv_obj_set_style_pad_row(grid, CP_S(4), 0);
+    lv_obj_set_style_pad_column(grid, CP_S(4), 0);
     lv_obj_remove_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
     for (int i = 0; i < offered; ++i) {
         char label[16];
         lv_snprintf(label, sizeof(label), "Track %d", i + 1);
-        lv_obj_set_size(bounce_button(grid, label, bounce_track_cb, (void*)(intptr_t)i), LV_PCT(49), 24);
+        lv_obj_set_size(bounce_button(grid, label, bounce_track_cb, (void*)(intptr_t)i), LV_PCT(49), CP_S(24));
     }
-    lv_obj_set_height(bounce_button(s_bounceBox, "Cancel", bounce_close_cb, nullptr), 24);
+    lv_obj_set_height(bounce_button(s_bounceBox, "Cancel", bounce_close_cb, nullptr), CP_S(24));
 }
 
 lv_obj_t* make_row(lv_obj_t* parent, int32_t h)
 {
     lv_obj_t* r = lv_obj_create(parent);
     lv_obj_remove_style_all(r);
-    lv_obj_set_size(r, LV_PCT(100), h);
+    lv_obj_set_size(r, LV_PCT(100), CP_S(h));
     lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(r, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(r, 3, 0);
+    lv_obj_set_style_pad_column(r, CP_S(3), 0);
     lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE);
     return r;
 }
@@ -1053,9 +1063,7 @@ void changed()
 void scene_window_close()
 {
     if (!s_sceneWin) return;
-    encoder_home();
-    lv_group_delete_deferred(s_sceneGroup);   // the click that closed it is still being read
-    s_sceneGroup = nullptr;
+    crosspad_gui::nav_group_close(s_sceneGroup);
     lv_obj_delete_async(s_sceneWin);
     s_sceneWin = s_sceneName = nullptr;
     for (auto& k : s_sceneKeys) k = nullptr;
@@ -1080,14 +1088,13 @@ void track_bounce_open_cb(lv_event_t* e) { scene_window_close(); track_bounce_cb
 lv_obj_t* scene_button(lv_obj_t* parent, int32_t w, const char* text, lv_event_cb_t cb)
 {
     lv_obj_t* b = lv_button_create(parent);
-    lv_obj_set_size(b, w, 28);
+    lv_obj_set_size(b, CP_S(w), CP_S(28));
     lv_obj_set_style_pad_all(b, 0, 0);
-    lv_obj_set_style_radius(b, 6, 0);
+    lv_obj_set_style_radius(b, CP_S(6), 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_set_style_bg_color(b, kPanel, 0);
     lv_obj_set_style_bg_color(b, lv_color_hex(0x2C3239), LV_STATE_PRESSED);
-    lv_obj_set_style_outline_color(b, kHead, LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
+    crosspad_gui::nav_focus_ring(b, kHead);
     if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
     lv_obj_t* l = lv_label_create(b);
     lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);
@@ -1102,27 +1109,26 @@ void scene_window_build()
 {
     s_sceneWin = lv_obj_create(s_root);
     lv_obj_remove_style_all(s_sceneWin);
-    lv_obj_set_size(s_sceneWin, 320, 240);
+    lv_obj_set_size(s_sceneWin, LV_PCT(100), LV_PCT(100));
     lv_obj_set_pos(s_sceneWin, 0, 0);
     lv_obj_set_style_bg_color(s_sceneWin, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(s_sceneWin, LV_OPA_60, 0);
     lv_obj_add_flag(s_sceneWin, LV_OBJ_FLAG_CLICKABLE);   // a tap beside the panel lands nowhere
     lv_obj_remove_flag(s_sceneWin, LV_OBJ_FLAG_SCROLLABLE);
 
-    s_sceneGroup = lv_group_create();
-    if (lv_indev_t* enc = encoder()) lv_indev_set_group(enc, s_sceneGroup);
+    s_sceneGroup = crosspad_gui::nav_group_open();
 
     lv_obj_t* p = lv_obj_create(s_sceneWin);
     lv_obj_remove_style_all(p);
-    lv_obj_set_size(p, 304, 228);
+    lv_obj_set_size(p, CP_S(304), CP_S(196));
     lv_obj_center(p);
     lv_obj_set_style_bg_color(p, kBg, 0);
     lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(p, 8, 0);
+    lv_obj_set_style_radius(p, CP_S(8), 0);
     lv_obj_set_style_border_color(p, lv_color_hex(0x3A4048), 0);
-    lv_obj_set_style_border_width(p, 1, 0);
-    lv_obj_set_style_pad_all(p, 7, 0);
-    lv_obj_set_style_pad_row(p, 5, 0);
+    lv_obj_set_style_border_width(p, CP_S(1), 0);
+    lv_obj_set_style_pad_all(p, CP_S(6), 0);
+    lv_obj_set_style_pad_row(p, CP_S(4), 0);
     lv_obj_set_flex_flow(p, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -1132,7 +1138,7 @@ void scene_window_build()
     lv_obj_set_flex_grow(title, 1);
     lv_label_set_text(title, in_track() ? "TRACK" : "SCENE");
     lv_obj_t* done = scene_button(head, 56, LV_SYMBOL_OK " Done", scene_close_cb);
-    lv_obj_set_height(done, 20);
+    lv_obj_set_height(done, CP_S(20));
     lv_obj_set_style_bg_color(done, kAccent, 0);
     lv_obj_set_style_text_color(lv_obj_get_child(done, 0), kInk, 0);
 
@@ -1141,7 +1147,7 @@ void scene_window_build()
     lv_obj_t* r1 = make_row(p, 28);
     s_sceneKeys[0] = scene_button(r1, 32, LV_SYMBOL_LEFT, scene_prev_cb);
     s_sceneName = lv_label_create(r1);
-    lv_obj_set_width(s_sceneName, 80);
+    lv_obj_set_width(s_sceneName, CP_S(80));
     lv_obj_set_style_text_font(s_sceneName, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_align(s_sceneName, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(s_sceneName, "");
@@ -1188,6 +1194,181 @@ void scene_window_build()
 
     sync_ui();
     lv_group_focus_obj(in_track() ? s_eraseBtn : s_sceneKeys[1]);
+}
+
+// ── where the app is, for a computer that shows this CrossPad ──────────────
+
+/// Arrange's block this screen is, or none. False when the song is not here yet.
+bool show_track(bool held, int track, uint32_t bar, uint8_t scene, crosspad::SeqSource source)
+{
+    crosspad::ArrangeFocus& f = crosspad::arrangeFocus();
+    if (held == in_track() &&
+        (!held || (f.track == track && f.bar == bar && f.scene == scene && f.source == source))) return true;
+    auto* se = songs();
+    auto* sq = seq();
+    if (!se || !sq) return false;
+    scene_window_close();                  // its title and keys say which it is
+    if (!held) {
+        se->closeSeqEdit();
+        f.clear();
+    } else {
+        f.clear();
+        f.track  = track;
+        f.seq    = true;
+        f.source = source;
+        f.scene  = scene;
+        f.bar    = bar;
+        if (!se->openSeqEdit((uint8_t)track, bar, scene)) { f.clear(); return false; }
+        sq->selectScene(scene);
+    }
+    editor_refresh();
+    return true;
+}
+
+void place(crosspad_gui::Place& p)
+{
+    enum Window { WIN_NONE, WIN_SCENE, WIN_SRC, WIN_BOUNCE };
+    enum Stage { ASKING, RUNNING, ENDED };      // ENDED + BounceEnd
+
+    const EditorPlace editor(p);
+
+    const crosspad::ArrangeFocus& f = crosspad::arrangeFocus();
+    bool held = in_track();
+    int track = held ? f.track : 0, scene = held ? f.scene : 0, source = held ? (int)f.source : 0;
+    uint32_t bar = held ? f.bar : 0;
+    p.flag(held);
+    if (held) {
+        p.num(track, 0, crosspad::AudioSong::kTracks - 1);
+        p.num(bar, 0, 16383);
+        p.num(scene, 0, 31);
+        p.num(source, 0, (int)crosspad::SeqSource::Pitch);
+    }
+
+    /* The instrument by its folder in the library; the notes the pads have, as
+     * Pitch Play left them, name the lanes and the range in SRC. */
+    bool inst = s_src == Src::Inst;
+    std::string folder, name = s_instName;
+    if (inst) {
+        const size_t end = s_instPath.find_last_of('/');
+        const size_t from = end == std::string::npos || !end ? std::string::npos : s_instPath.find_last_of('/', end - 1);
+        if (from != std::string::npos) folder = s_instPath.substr(from + 1, end - from - 1);
+    }
+    int window = s_sceneWin ? WIN_SCENE : s_srcBox ? WIN_SRC : s_bounceBox ? WIN_BOUNCE : WIN_NONE;
+    p.flag(inst);
+    if (inst) {
+        p.text(folder, 38);
+        p.text(name, 22);
+    }
+    p.num(window, WIN_NONE, WIN_BOUNCE);
+    uint8_t map[kSeqPads];
+    std::memcpy(map, s_ps.padMidiMap, sizeof(map));
+    if (inst || window == WIN_SRC) for (uint8_t& note : map) p.num(note, 0, 127);
+
+    bool armed = s_clearArmed;
+    auto* perf = pad_performance();
+    int levels = perf ? (int)perf->levels() : 0;
+    int stage = !s_bounceText ? ASKING : s_bouncing ? RUNNING : ENDED + (int)s_bounceEnd;
+    int bScene = s_bounceScene, bTrack = s_bounceTrack;
+    std::string file = s_bounceFile, error = s_bounceError;
+    if (window == WIN_SCENE) {
+        p.flag(armed);
+        p.num(levels, 0, (int)crosspad::PadLevels::Pitch);
+    } else if (window == WIN_BOUNCE) {
+        p.num(stage, ASKING, ENDED + (int)BOUNCE_REFUSED);
+        p.num(bScene, 0, 31);
+        if (stage != ASKING) {
+            p.num(bTrack, 0, crosspad::AudioSong::kTracks - 1);
+            p.text(file, 24);
+            p.text(error, 30);
+        }
+    }
+    /* The settings the Tempo window and PRE show: in no file the view has. */
+    auto* sq = seq();
+    const bool settings = sq && (window == WIN_SCENE || editor.popup == POP_TEMPO_PLACE);
+    int quant = 0, strength = 0, countIn = 0, sound = 0, level = 0;
+    if (settings) {
+        quant = (int)sq->getQuantization();
+        strength = sq->getQuantizeStrength();
+        countIn = crosspad::transportCountInBars();
+        sound = (int)crosspad::transportClickSound();
+        level = (int)std::lround(crosspad::transportClickLevel() * 100);
+        p.num(quant, 0, (int)crosspad::Quantization::Off);
+        p.num(strength, 0, 100);
+        p.num(countIn, 0, 2);
+        p.num(sound, 0, (int)crosspad::ClickSound::Count - 1);
+        p.num(level, 0, 100);
+    }
+    if (!p.arrived()) return;
+
+    /* What is open and should not be goes first: the encoder is its. */
+    if (window != WIN_SCENE) scene_window_close();
+    if (window != WIN_SRC) src_close();
+    if (window != WIN_BOUNCE) bounce_close();
+
+    if (!show_track(held, track, bar, (uint8_t)scene, (crosspad::SeqSource)source)) p.later();
+
+    auto* host = inst_host();
+    if (!inst) {
+        if (s_src == Src::Inst) src_to_kit();
+    } else if (host && !folder.empty() && folder != ".." && folder.find_first_of("/\\:") == std::string::npos) {
+        const std::string path = host->libraryRoot() + "/" + folder + "/" + crosspad::IInstrumentHost::kFileName;
+        if (s_src != Src::Inst || s_instPath != path) {
+            src_to_inst(path, name);
+            if (s_src != Src::Inst) p.later();
+        }
+    }
+    if ((inst || window == WIN_SRC) && std::memcmp(map, s_ps.padMidiMap, sizeof(map)) != 0) {
+        std::memcpy(s_ps.padMidiMap, map, sizeof(map));
+        s_playGen = crosspad::instrumentPlayState().generation;
+        src_fill();
+        editor_refresh();
+    }
+
+    if (settings) {
+        /* Its values are not all in a row: a known one only. */
+        if (quant != (int)sq->getQuantization() &&
+            (quant <= (int)crosspad::Quantization::SixteenthTriplet || quant == (int)crosspad::Quantization::Off))
+            sq->setQuantization((crosspad::Quantization)quant);
+        if (strength != sq->getQuantizeStrength()) sq->setQuantizeStrength((uint8_t)strength);
+        /* Not transportSetCountInBars(): that saves it. */
+        if (countIn != crosspad::transportCountInBars()) {
+            if (countIn) sq->setCountInBars((uint8_t)countIn);
+            sq->setCountIn(countIn != 0);
+        }
+        if (sound != (int)crosspad::transportClickSound()) sq->setClickSound((crosspad::ClickSound)sound);
+        if (level != (int)std::lround(crosspad::transportClickLevel() * 100)) sq->setClickLevel(level / 100.0f);
+    }
+
+    editor.show(p);
+
+    if (window == WIN_SCENE) {
+        scene_window_open();
+        if (perf && (int)perf->levels() != levels) perf->setLevels((crosspad::PadLevels)levels);
+        if (armed != s_clearArmed) {
+            s_clearArmed = armed;
+            s_clearArmedAt = lv_tick_get();
+        }
+        sync_ui();
+    } else if (window == WIN_SRC) {
+        if (!s_srcBox) src_cb(nullptr);
+    } else if (window == WIN_BOUNCE) {
+        /* The window only: the take is the CrossPad's. */
+        if (s_bounceBox && stage == ASKING && s_bounceText) bounce_close();
+        if (!s_bounceBox) bounce_cb(nullptr);
+        if (!s_bounceBox) { p.later(); return; }
+        if (stage == ASKING) {
+            if (bScene == s_bounceScene) return;
+            bounce_close();                    // asked about another scene
+            if (sq && sq->getActiveScene() == bScene) bounce_cb(nullptr);
+            else p.later();                    // the scene is on its way
+            return;
+        }
+        const bool ended = s_bounceText && !s_bouncing;
+        if (!s_bounceText || bScene != s_bounceScene || bTrack != s_bounceTrack || (ended && stage == RUNNING))
+            bounce_show((uint8_t)bScene, (uint8_t)bTrack);
+        if (stage == RUNNING) s_bouncing = true;
+        else bounce_end((BounceEnd)(stage - ENDED), file, error);
+    }
 }
 
 }  // namespace
@@ -1270,7 +1451,6 @@ bool scene_window_shown() { return s_sceneWin != nullptr; }
 
 lv_group_t* main_group() { return s_encGroup; }
 
-lv_indev_t* encoder() { return crosspad_gui::getGuiPlatform().getNavigationEncoder(); }
 
 }  // namespace seqapp
 
@@ -1284,7 +1464,8 @@ void tick_cb(lv_timer_t*)
     if (in_track()) {
         if (auto* se = songs()) se->syncSeqEdit();
     }
-    if (s_bouncing) bounce_progress();
+    /* A view is told how the CrossPad's bounce stands (place()). */
+    if (s_bouncing && !crosspad_gui::app_feed::following()) bounce_progress();
     src_poll();
     sync_ui();
     editor_tick();
@@ -1297,14 +1478,7 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
     /* Before anything is built: the scene tag and the window depend on it. */
     adopt_song_track();
 
-    /* The screen has its own transport row: the shared one goes while it is
-     * up, and the app container grows to the whole 320 x 240. */
-    crosspad_gui::transportbar_set_hidden(true);
-
-    if (lv_indev_t* enc = encoder()) {
-        s_encGroup = lv_group_create();
-        lv_indev_set_group(enc, s_encGroup);
-    }
+    s_encGroup = crosspad_gui::nav_group_open();
 
     s_root = lv_obj_create(parent);
     lv_obj_set_size(s_root, LV_PCT(100), LV_PCT(100));
@@ -1339,6 +1513,7 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
     seq_rebuild_pads();
 
     editor_create(s_root);
+    crosspad_gui::Place::set(place);
 
     s_timer = lv_timer_create(tick_cb, kTickMs, nullptr);
 
@@ -1356,7 +1531,6 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
                 crosspad::transportClaim(crosspad::sequencerTransport());
             editor_refresh();
             if (s_timer) lv_timer_resume(s_timer);
-            encoder_home();
         });
     }
 
@@ -1365,6 +1539,7 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
 
 void Sequencer_destroy(lv_obj_t* root)
 {
+    crosspad_gui::Place::clear(place);
     if (s_timer) {
         lv_timer_delete(s_timer);
         s_timer = nullptr;
@@ -1395,11 +1570,7 @@ void Sequencer_destroy(lv_obj_t* root)
     s_srcNote.clear();
     s_srcListing = false;
 
-    /* The windows died with the tree; their groups go after this event. */
-    for (lv_group_t** g : {&s_srcGroup, &s_bounceGroup, &s_sceneGroup, &s_encGroup}) {
-        if (*g) lv_group_delete_deferred(*g);
-        *g = nullptr;
-    }
+    for (lv_group_t** g : {&s_srcGroup, &s_bounceGroup, &s_sceneGroup, &s_encGroup}) crosspad_gui::nav_group_close(*g);
     s_bounceBox = s_bounceText = s_bounceBar = s_bounceBtn = nullptr;
     s_bouncing = false;
     s_srcBox = s_srcList = s_srcNoteLbl = s_srcOctLbl = s_srcChordLbl = s_srcClose = s_srcLabel = nullptr;
@@ -1408,8 +1579,6 @@ void Sequencer_destroy(lv_obj_t* root)
     s_syncBtn = s_levelsBtn = s_clearBtn = s_preBtn = s_eraseBtn = nullptr;
     s_clearArmed = false;
     s_root = nullptr;
-
-    crosspad_gui::transportbar_set_hidden(false);
 
     if (root) lv_obj_delete_async(root);
 }

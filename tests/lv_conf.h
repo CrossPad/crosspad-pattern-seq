@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// LVGL for the screen's host test (test_hold.cpp): the board's colour depth and
+// LVGL for the screen's host test (test_grid_cycle.cpp): the board's colour depth and
 // the fonts the screen uses; everything else is LVGL's default.
 #ifndef LV_CONF_H
 #define LV_CONF_H
