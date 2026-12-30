@@ -11,6 +11,7 @@
  * editors and the Tempo and Swing windows.
  */
 
+#include "crosspad-gui/twin/place.h"
 #include "crosspad/sequencer/SequencerController.hpp"
 #include "crosspad/song/ISongEngine.hpp"
 
@@ -41,12 +42,10 @@ void lane_name(uint8_t pad, char* buf, size_t n);
 void scene_window_open();
 bool scene_window_shown();
 
-/// The screen's own encoder group, and the encoder (both nullptr on a
-/// platform without one).
+/// The screen's own encoder group.
 lv_group_t* main_group();
-lv_indev_t* encoder();
 
-/// Concept D, built into @p root (320 x 240, the top row hidden).
+/// Concept D, built into @p root (320 x 200, under the shared transport bar).
 void editor_create(lv_obj_t* root);
 /// From the app's timer: transport, playhead, deferred rebuilds.
 void editor_tick();
@@ -54,5 +53,18 @@ void editor_tick();
 void editor_destroy();
 /// Something the editor shows changed outside it (a scene step, a kit).
 void editor_refresh();
+
+/// EditorPlace::popup with the Tempo window open.
+constexpr int POP_TEMPO_PLACE = 1;
+
+/// The editor's part of where the app is (twin/place.h): read and written when
+/// made, gone to by show() once all of the place is read.
+struct EditorPlace {
+    int  bar, lane, rel, res, scope, view, popup, rep, clipBar;
+    int  muted, solo;
+    bool follow, edit, rackPage, repOpen, tapped, clip;
+    explicit EditorPlace(crosspad_gui::Place& p);
+    void show(crosspad_gui::Place& p) const;
+};
 
 }  // namespace seqapp

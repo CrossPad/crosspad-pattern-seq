@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Host test of the Sequencer's STEP editor (seq_editor.cpp) on LVGL, with the
 // harness of test_hold.cpp. STEP's sixteen keys are sixteenths whatever GRID
-// says: at each GRID value (1/8, 1/16, 1/32) a note put on any of the sixteen
+// says: at each GRID value a note put on any of the sixteen
 // steps is the selected one -- white frame, NUDGE and VEL show it and change
 // it -- by finger and by the encoder's cursor.
 // Built by CMakeLists.txt. Exit 0 = passed.
+#include "crosspad-gui/twin/place.h"
 #include "seq_internal.h"
 
+#include "crosspad-gui/components/transport_bar.h"
+#include "crosspad-gui/platform/IGuiPlatform.h"
 #include "crosspad/sequencer/MetronomeNode.hpp"
+#include "crosspad/pad/PadManager.hpp"
 #include "crosspad/platform/PlatformServices.hpp"
 #include "crosspad/sequencer/PatternSequencer.hpp"
 #include "crosspad/transport/SequencerTransport.hpp"
@@ -35,6 +39,7 @@ void check(bool ok, const std::string& what)
 crosspad::MetronomeNode g_clock;
 crosspad::PatternSequencer g_engine;
 crosspad::SequencerController g_ctrl;
+crosspad::PadManager g_pads;
 lv_group_t* g_group = nullptr;
 lv_indev_t* g_encoder = nullptr;
 
@@ -142,10 +147,13 @@ void tap_half(lv_obj_t* root, const char* key, bool plus)
     finger(plus ? a.x2 - 9 : a.x1 + 9, a.y1 + 19, kTapMs);
 }
 
-/* STEP's geometry (seq_editor.cpp): the editor starts at y 56, 8 rows of 23 px,
- * pad 1 on the first; step i's key is 12 px wide from step_x(i). */
+/* STEP's geometry (seq_editor.cpp) on this 320 x 240: the editor starts at
+ * y 56, 8 rows of 23 px, pad 1 on the first; step i's key is 12 px wide from
+ * step_x(i). The ruler above it has the view's three keys, 14 px each. */
 constexpr int kEditorY = 56, kRowH = 23;
 int step_x(int i) { return (int)(95 + (i / 4) * 56.5f + (i % 4) * 13.5f); }
+enum { GRID, STEP, PAD };
+void tap_view(int v) { finger(1 + v * 14 + 6, 48, kTapMs); }
 void tap_step(int row, int i) { finger(step_x(i) + 6, kEditorY + row * kRowH + 11, kTapMs); }
 /* The white frame of the selection, read on its left edge. */
 bool framed(int row, int i)
@@ -201,6 +209,14 @@ lv_group_t* main_group() { return g_group; }
 lv_indev_t* encoder() { return g_encoder; }
 }  // namespace seqapp
 
+/* ── crosspad-gui's nav_group asks these two; no shared bar and no platform here ── */
+namespace crosspad_gui {
+bool transportbar_owns(const lv_obj_t*) { return false; }
+namespace app_feed { bool following() { return false; } }
+int32_t Place::number(int32_t v, int32_t, int32_t) { return v; }
+IGuiPlatform* guiPlatformOrNull() { return nullptr; }
+}  // namespace crosspad_gui
+
 int main()
 {
     lv_init();
@@ -226,6 +242,7 @@ int main()
     g_ctrl.init(g_engine);
     g_ctrl.setSceneBars(g_ctrl.getActiveScene(), 2);
     crosspad::getPlatformServices().sequencer = &g_ctrl;
+    crosspad::getPlatformServices().padManager = &g_pads;
     crosspad::transportClaim(crosspad::sequencerTransport());
 
     lv_obj_t* root = lv_screen_active();
@@ -233,11 +250,11 @@ int main()
     run(200);
 
     const int T16 = crosspad::SequencerLimits::PPQ / 4;
-    finger(30, 48, kTapMs);   // the ruler's STEP key
+    tap_view(STEP);
     check(find_text(root, "MODE") != nullptr && value_of(root, "GRID") == "1/16", "the screen opens on GRID 1/16");
 
-    /* GRID cycles 1/16 -> 1/32 -> 1/8; each of the three, all sixteen steps. */
-    const char* const grids[3] = {"1/32", "1/8", "1/16"};
+    /* GRID's five values from 1/16 round to it, all sixteen steps at each. */
+    const char* const grids[] = {"1/16T", "1/32", "1/8", "1/8T", "1/16"};
     for (const char* grid : grids) {
         tap_key(root, "GRID");
         check(value_of(root, "GRID") == grid, std::string("GRID is ") + grid);
@@ -302,16 +319,37 @@ int main()
     tap_step(0, 1);
     check(value_of(root, "VEL") == "100", "step 2 selected at GRID 1/16");
     tap_key(root, "MODE");
-    tap_key(root, "GRID");
-    tap_key(root, "GRID");
+    for (int i = 0; i < 3; i++) tap_key(root, "GRID");
     check(value_of(root, "GRID") == "1/8", "GRID to 1/8 in STEP");
     tap_key(root, "MODE");
     check(value_of(root, "VEL") == "100" && framed(0, 1), "step 2 is still selected at GRID 1/8");
     shot();
-    finger(10, 48, kTapMs);   // the ruler's GRID key: the piano roll
+    tap_view(GRID);
     check(value_of(root, "VEL") == "100", "and in GRID view, VEL " + value_of(root, "VEL"));
-    finger(30, 48, kTapMs);
+    tap_view(PAD);
+    check(value_of(root, "VEL") == "100", "and in PAD view, VEL " + value_of(root, "VEL"));
+    tap_view(STEP);
     check(value_of(root, "VEL") == "100" && framed(0, 1), "and back in STEP");
+
+    /* Bar 2's first step nudged ten ticks before the bar line: at GRID 1/32
+     * that is a cell of bar 1. The cursor stays in the bar on show, so what the
+     * encoder puts in goes there. */
+    tap_key(root, "MODE");
+    tap_key(root, "POS");
+    for (int i = 0; i < 4; i++) tap_key(root, "GRID");
+    check(value_of(root, "GRID") == "1/32", "GRID to 1/32, bar 2 on show");
+    tap_key(root, "MODE");
+    tap_step(2, 0);
+    for (int k = 0; k < 10; k++) tap_half(root, "NUDGE", false);
+    const uint32_t bar2 = (uint32_t)(16 * T16);
+    check(notes_of(2).t == bar2 - 10, "the note is ten ticks before bar 2");
+    tap_view(GRID);
+    lv_point_t mid = {200, kEditorY + 100};
+    lv_group_focus_obj(lv_indev_search_obj(root, &mid));
+    lv_group_set_editing(g_group, true);
+    encoder_press(kTapMs);
+    const Got g = notes_of(2);
+    check(g.count == 2 && g.t == bar2, "a click in GRID puts a note on bar 2's first cell, note at " + std::to_string(g.t));
 
     seqapp::editor_destroy();
     std::printf("%s\n", failures ? "FAILED" : "PASSED");

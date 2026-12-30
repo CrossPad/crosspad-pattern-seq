@@ -3,13 +3,20 @@
  * @file seq_editor.cpp
  * @brief The Sequencer's screen, concept D ("LVGL PROTO/crosspad-seq-lvgl").
  *
- *   y 0..40    the green row: transport and the page's keys (lv buttons, rebuilt
- *              only when the page changes -- SEQ, EDIT or the REP rates)
+ * Under the shared transport bar, in the 320 x 200 left to the app:
+ *
+ *   y 0..40    the green row: the page's keys (lv buttons, rebuilt only when the
+ *              page changes -- SEQ, EDIT or the REP rates). PLAY, REC, DUB and
+ *              the tempo are the shared bar's, so not here.
  *   y 29..40   the bar strip, drawn: the loop's bars, the bar on show, the
  *              playhead; its two ends open the scene window
- *   y 40..56   the ruler, drawn: GRID / STEP switch, beats, the selection
- *   y 56..240  the editor, drawn: GRID (16 pads by the bar's grid) or STEP
- *              (8 pads a page: mute, volume, pan, 16 steps)
+ *   y 40..56   the ruler, drawn: GRID / STEP / PAD switch, beats, the selection
+ *   y 56..200  the editor, drawn: GRID (16 pads by the bar's grid), STEP
+ *              (8 pads a page: mute, volume, pan, 16 steps) or PAD (one pad's
+ *              steps, big, for the encoder, over the whole sequence in small)
+ *
+ * A pad hit selects its lane in every view and focuses its note in the bar
+ * on show nearest the playhead (stopped: the cursor).
  *
  * Everything drawn is drawn into the layer from the pattern -- no object per
  * cell, which on this board is the difference between a screen and running
@@ -21,14 +28,19 @@
  */
 
 #include "seq_internal.h"
+#include "crosspad-gui/design/cp_scale.h"
+#include "crosspad-gui/components/nav_group.h"
 
 #include "crosspad/kit/IKitManager.hpp"
 #include "crosspad/kit/KitInfo.hpp"
 #include "crosspad/pad/IPadMix.hpp"
+#include "crosspad/pad/PadManager.hpp"
 #include "crosspad/platform/PlatformServices.hpp"
 #include "crosspad/song/ArrangeFocus.hpp"
 #include "crosspad/transport/SongTransport.hpp"
 #include "crosspad/transport/Transport.hpp"
+#include "crosspad-gui/components/transport_bar.h"
+#include "crosspad-gui/twin/app_feed.h"
 #include "crosspad-gui/design/cp_design.h"
 #include "crosspad-gui/widgets/gui_helpers.h"
 
@@ -69,7 +81,6 @@ const lv_color_t C_AMBER = lv_color_hex(0xFFC857);
 const lv_color_t C_GREEN = lv_color_hex(0x00FF88);
 const lv_color_t C_INK   = lv_color_hex(0x06120C);
 const lv_color_t C_TINT  = lv_color_hex(0x3A302A);
-const lv_color_t C_HOST  = lv_color_hex(0x4FC3F7);   ///< a host's MIDI clock has the tempo
 constexpr lv_opa_t TILE_OPA = 36;                    ///< rgba(6,18,12,0.14) on the green row
 
 /* The prototype's 8 / 10 / 12 / 14 / 18. This firmware builds no Montserrat 8
@@ -88,9 +99,21 @@ constexpr int32_t T16  = PPQ / 4;                          // a sixteenth
 constexpr int32_t TBAR = PPQ * 4;                          // a 4/4 bar
 constexpr uint16_t kMaxNotes = 192;                        // PatternSequencer::kMaxEvents
 
-const int         RES_STEPS[3] = {8, 16, 32};
-const char* const RES_L[3]     = {"1/8", "1/16", "1/32"};
-const uint8_t     SWING_PER[3] = {2, 4, 8};                // the engine's subdivision per RES_L
+/* The grid's cells a bar, triplets between their neighbours by density. */
+constexpr int     kRes         = 5;
+const int         RES_STEPS[kRes] = {8, 12, 16, 24, 32};
+const char* const RES_L[kRes]     = {"1/8", "1/8T", "1/16", "1/16T", "1/32"};
+constexpr int     kRes16          = 2;                     ///< 1/16, where the grid starts
+/* Swing is on straight subdivisions only. */
+const char* const SW_RES_L[3]  = {"1/8", "1/16", "1/32"};
+const uint8_t     SWING_PER[3] = {2, 4, 8};                // the engine's subdivision per SW_RES_L
+/* What a take snaps to: the seven the screen had before concept D. */
+constexpr int     kRecQ = 7;
+const char* const RECQ_L[kRecQ] = {"OFF", "1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"};
+const crosspad::Quantization RECQ_V[kRecQ] = {
+    crosspad::Quantization::Off, crosspad::Quantization::Quarter, crosspad::Quantization::Eighth,
+    crosspad::Quantization::EighthTriplet, crosspad::Quantization::Sixteenth,
+    crosspad::Quantization::SixteenthTriplet, crosspad::Quantization::ThirtySecond};
 const char* const REP_L[8]     = {"OFF", "1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32", "1/32T"};
 const int32_t     LENS[5]      = {12, 24, 48, 96, 192};
 const char* const LEN_L[5]     = {"1/32", "1/16", "1/8", "1/4", "1/2"};
@@ -104,7 +127,13 @@ const uint8_t     SW_SAMPLER[7] = {50, 54, 58, 62, 66, 70, 75};
 const uint8_t     SW_ENGINE[7]  = {0, 16, 32, 48, 67, 80, 100};
 
 enum { POP_NONE, POP_TEMPO, POP_SWING };
-enum { VIEW_GRID, VIEW_STEP };
+static_assert(POP_TEMPO == POP_TEMPO_PLACE, "what the place says");
+enum { VIEW_GRID, VIEW_STEP, VIEW_PAD, VIEW_COUNT };
+
+/* The app's height under the shared transport bar, and the editor's under
+ * the green row and the ruler. */
+constexpr int32_t SCREEN_H = 240 - TRANSPORT_BAR_HEIGHT;
+constexpr int32_t ED_Y     = 56;
 enum Page { PAGE_SEQ, PAGE_EDIT, PAGE_REP };
 
 /// A note of the scene on show, as the sequencer has it.
@@ -119,7 +148,7 @@ struct State {
     int      lane = 0;          ///< the pad selected
     int32_t  selT = 0;          ///< the grid position selected, ticks into the scene
     bool     follow = true;     ///< the bar on show follows the playhead
-    int      res = 1;           ///< RES_STEPS index
+    int      res = kRes16;      ///< RES_STEPS index
     bool     edit = false;      ///< MODE: SEQ or EDIT
     int      scope = 0;         ///< what EDIT's keys change: the note, the row, the bar
     int      view = VIEW_GRID;
@@ -144,6 +173,7 @@ lv_obj_t* s_root   = nullptr;
 lv_obj_t* s_top    = nullptr;
 lv_obj_t* s_posbar = nullptr;
 lv_obj_t* s_header = nullptr;
+lv_obj_t* s_switch = nullptr;   ///< its view keys, one step of the encoder
 lv_obj_t* s_editor = nullptr;
 lv_obj_t* s_pop    = nullptr;
 lv_group_t* s_popGroup = nullptr;
@@ -151,12 +181,19 @@ int       s_builtPage = -1;
 int       s_builtPopup = POP_NONE;
 int32_t   s_headX = -1;      ///< GRID playhead as drawn, editor-local x
 int       s_cur16 = -1;      ///< the sixteenth under the playhead, in the bar on show
+int32_t   s_ovX = -1;        ///< PAD: the overview's playhead as drawn
+bool      s_wasPlaying = false;  ///< a start (the shared bar's PLAY) brings LIVE back
+int       s_pvCur = -1;      ///< PAD: the step under the playhead, as drawn
 uint32_t  s_nameTick = 0;
+
+/* The pad manager's stamp of the last hit a player made, as the tick last
+ * took it up: a hit is a stamp that moved. */
+uint32_t s_hitStamp = 0;
 
 // ── ids: a key's user data is id * 100 + index ─────────────────────────────
 
 enum {
-    ID_PLAY = 1, ID_MODE, ID_REC, ID_DUB, ID_BPM, ID_GRIDRES, ID_SWING, ID_POS, ID_REP, ID_MUTE, ID_SOLO,
+    ID_MODE = 1, ID_TEMPO, ID_GRIDRES, ID_SWING, ID_POS, ID_REP, ID_MUTE, ID_SOLO,
     ID_SCOPE, ID_NUDGE_M, ID_NUDGE_P, ID_VEL_M, ID_VEL_P, ID_LEN, ID_QNT, ID_CLIP,
     ID_REPRATE, ID_REPCLOSE,
     ID_POP_CLOSE, ID_BPM_M, ID_BPM_P, ID_BPM_VAL, ID_TAP, ID_LOOP, ID_MET, ID_METSND, ID_METVOL,
@@ -185,7 +222,7 @@ float playhead();
 int     u_ticks() { return TBAR / RES_STEPS[S.res]; }
 int32_t snap_t(int32_t t) { const int u = u_ticks(); return (int32_t)std::lround((double)t / u) * u; }
 int32_t snap16(int32_t t) { return (int32_t)std::lround((double)t / T16) * T16; }
-/* What a cell of the editor on show is: GRID's value in the GRID view, a
+/* What a cell of the editor on show is: GRID's value in GRID and PAD, a
  * sixteenth in STEP, whose sixteen keys are sixteenths whatever GRID says. The
  * selection, NUDGE and QNT count in it: with GRID's own value in STEP, a note
  * on step 2, 4, .. 16 at GRID 1/8 was never the selected one. */
@@ -252,8 +289,9 @@ void reselect(Fn change)
     const Note* cur = cur_note();
     const int32_t t = cur ? cur->t : S.selT;
     change();
-    S.selT = snap_cell(t);
-    if (S.selT >= S.bar * TBAR + TBAR) S.selT -= cell_ticks();
+    /* A note nudged over the bar line may be a cell of the bar beside it now. */
+    const int32_t first = S.bar * TBAR;
+    S.selT = std::clamp(snap_cell(t), first, first + TBAR - cell_ticks());
 }
 
 bool in_scope(const Note& n)
@@ -295,6 +333,25 @@ void clamp_bar()
 }
 
 void request_rebuild() { S.dirty = true; }
+
+/// A pad hit: its lane selected, and the cursor on its note in the bar on
+/// show nearest the playhead (the hit just recorded, in a take) or, stopped,
+/// nearest the cursor. A pad with no note there keeps the cursor's column.
+void focus_pad_note(int l, float ph)
+{
+    S.lane = l;
+    if (S.view == VIEW_STEP) S.rackPage = l >= 8;
+    const float at = (ph >= 0 && (int)(ph / TBAR) == S.bar) ? ph : (float)S.selT;
+    int best = -1;
+    float bestD = 0;
+    for (uint16_t i = 0; i < s_noteCount; ++i) {
+        const Note& n = s_notes[i];
+        if (n.pad != l || !in_bar(n.t, S.bar)) continue;
+        const float d = std::fabs((float)n.t - at);
+        if (best < 0 || d < bestD) { best = i; bestD = d; }
+    }
+    if (best >= 0) S.selT = snap_cell(s_notes[best].t);
+}
 
 /// Tap on a cell: an empty one gets a note and is selected; the selected
 /// note goes; another note is selected. STEP in SEQ mode toggles.
@@ -376,11 +433,11 @@ lv_obj_t* box(lv_obj_t* parent, int32_t x, int32_t y, int32_t w, int32_t h, lv_c
 {
     lv_obj_t* o = lv_obj_create(parent);
     lv_obj_remove_style_all(o);
-    lv_obj_set_pos(o, x, y);
-    lv_obj_set_size(o, w, h);
+    lv_obj_set_pos(o, CP_S(x), CP_S(y));
+    lv_obj_set_size(o, CP_S(w), CP_S(h));
     lv_obj_set_style_bg_color(o, bg, 0);
     lv_obj_set_style_bg_opa(o, opa, 0);
-    lv_obj_set_style_radius(o, radius, 0);
+    lv_obj_set_style_radius(o, CP_S(radius), 0);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
     return o;
@@ -419,8 +476,7 @@ lv_obj_t* button(lv_obj_t* parent, int32_t x, int32_t y, int32_t w, int32_t h, l
     lv_obj_set_user_data(b, ud);
     lv_obj_add_event_cb(b, on_btn, LV_EVENT_CLICKED, nullptr);
     lv_obj_add_event_cb(b, on_btn, LV_EVENT_SHORT_CLICKED, nullptr);
-    lv_obj_set_style_outline_color(b, lv_color_white(), LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUS_KEY);
+    crosspad_gui::nav_focus_ring(b, lv_color_white(), lv_color_black(), 0);   // round it: a tile's text goes to its edge
     if (group) lv_group_add_obj(group, b);
     return b;
 }
@@ -449,27 +505,44 @@ bool is_tap(lv_event_t* e)
 /// The font a value is set in: 14 where it fits the tile, 10 where not.
 const lv_font_t* value_font(const char* s, int32_t w)
 {
-    return lv_text_get_width(s, (uint32_t)std::strlen(s), F14, 0) <= w - 4 ? F14 : F10;
+    /* lv_text_get_size(), not lv_text_get_width(): the latter went private
+     * in LVGL 9.4 (the PC simulator's LVGL), the former is public in both. */
+    lv_point_t sz;
+    lv_text_get_size(&sz, s, F14, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    return sz.x <= CP_S(w - 4) ? F14 : F10;
 }
 
 // ── the green row ──────────────────────────────────────────────────────────
 
-enum class Kind : uint8_t { Value, Icon, Dot, Letter, Split, Rate };
+enum class Kind : uint8_t { Value, Icon, Letter, Split, Rate };
 struct Tile {
     int       id = 0;
     Kind      kind = Kind::Value;
     int32_t   w = 0;
     lv_obj_t* btn = nullptr;
-    lv_obj_t* key = nullptr;    ///< caption (Value, Dot, Split), symbol (Icon), letter (Letter)
+    lv_obj_t* key = nullptr;    ///< caption (Value, Split), symbol (Icon), letter (Letter)
     lv_obj_t* val = nullptr;    ///< value (Value, Split, Rate)
-    lv_obj_t* dot = nullptr;    ///< REC and DUB
 };
 constexpr int kMaxTiles = 12;
 Tile s_tiles[kMaxTiles];
 int  s_tileCount = 0;
 
+/* The screen is drawn for the board's 320 x 200. On a larger one (the PC
+ * simulator's 16:9 fullscreen) the top bar's tiles, the strip, the grid and
+ * the rack stretch by the width and the editor's rows by the height;
+ * editor_create() sets these from the root. The design's numbers on
+ * 320 x 200, under the transport bar. */
+int32_t s_W = 320, s_H = SCREEN_H;
+/// A design x, and a design span's width, on the screen as it is.
+int32_t sx(int32_t x) { return x * s_W / 320; }
+int32_t sw(int32_t x, int32_t w) { return sx(x + w) - sx(x); }
+int32_t ed_h() { return s_H - ED_Y; }   ///< the editor under the green row and the ruler: 144
+
 Tile& add_tile(int id, Kind kind, int32_t x, int32_t w, int idx = 0)
 {
+    /* The design's place on the 320 px bar, stretched with the screen. */
+    w = sw(x, w);
+    x = sx(x);
     Tile& t = s_tiles[s_tileCount++];
     t = Tile{};
     t.id = id;
@@ -480,13 +553,13 @@ Tile& add_tile(int id, Kind kind, int32_t x, int32_t w, int idx = 0)
         t.btn = box(s_top, x, 2, w, 28, C_INK, TILE_OPA, 6);
         t.key = text(t.btn, "", F8, C_INK);
         lv_obj_set_style_text_opa(t.key, 205, 0);
-        lv_obj_align(t.key, LV_ALIGN_TOP_MID, 0, 2);
+        lv_obj_align(t.key, LV_ALIGN_TOP_MID, 0, CP_S(2));
         lv_obj_t* m = button(t.btn, 2, 13, 15, 13, C_INK, 41, 4, UD(id, 0), main_group());
         lv_obj_center(text(m, LV_SYMBOL_LEFT, F10, C_INK));
         lv_obj_t* p = button(t.btn, w - 17, 13, 15, 13, C_INK, 41, 4, UD(id + 1, 0), main_group());
         lv_obj_center(text(p, LV_SYMBOL_RIGHT, F10, C_INK));
         t.val = text(t.btn, "", F10, C_INK);
-        lv_obj_align(t.val, LV_ALIGN_BOTTOM_MID, 0, -2);
+        lv_obj_align(t.val, LV_ALIGN_BOTTOM_MID, 0, CP_S(-2));
         return t;
     }
     t.btn = button(s_top, x, 2, w, 28, C_INK, TILE_OPA, 6, UD(id, idx), main_group());
@@ -494,29 +567,22 @@ Tile& add_tile(int id, Kind kind, int32_t x, int32_t w, int idx = 0)
         case Kind::Value:
             t.key = text(t.btn, "", F8, C_INK);
             lv_obj_set_style_text_opa(t.key, 205, 0);
-            lv_obj_align(t.key, LV_ALIGN_TOP_MID, 0, 3);
+            lv_obj_align(t.key, LV_ALIGN_TOP_MID, 0, CP_S(3));
             t.val = text(t.btn, "", F14, C_INK);
-            lv_obj_align(t.val, LV_ALIGN_BOTTOM_MID, 0, -1);
+            lv_obj_align(t.val, LV_ALIGN_BOTTOM_MID, 0, CP_S(-1));
             break;
         case Kind::Icon:
         case Kind::Letter:
             t.key = text(t.btn, "", F14, C_INK);
             lv_obj_center(t.key);
             break;
-        case Kind::Dot:
-            t.dot = box(t.btn, (w - 10) / 2, 4, 10, 10, C_RED, 140, LV_RADIUS_CIRCLE);
-            t.val = text(t.btn, "", F10, C_INK);   // the count-in, over the dot
-            lv_obj_align(t.val, LV_ALIGN_TOP_MID, 0, 2);
-            t.key = text(t.btn, "", F8, C_INK);
-            lv_obj_align(t.key, LV_ALIGN_BOTTOM_MID, 0, -3);
-            break;
         case Kind::Rate: {
             const char* nm = REP_L[idx];
             const bool sub = idx == 0 || nm[std::strlen(nm) - 1] == 'T';
             t.val = text(t.btn, "", F14, C_INK);
-            lv_obj_align(t.val, LV_ALIGN_TOP_MID, 0, sub ? 2 : 7);
+            lv_obj_align(t.val, LV_ALIGN_TOP_MID, 0, CP_S(sub ? 2 : 7));
             t.key = text(t.btn, "", F8, C_INK);
-            lv_obj_align(t.key, LV_ALIGN_BOTTOM_MID, 0, -3);
+            lv_obj_align(t.key, LV_ALIGN_BOTTOM_MID, 0, CP_S(-3));
             break;
         }
         case Kind::Split:
@@ -535,41 +601,41 @@ void build_topbar()
 
     lv_obj_clean(s_top);
     s_tileCount = 0;
-    add_tile(ID_PLAY, Kind::Icon, 2, 24);
     const Page p = page();
     if (p == PAGE_REP) {
-        for (int i = 0; i < 8; ++i) add_tile(ID_REPRATE, Kind::Rate, 28 + i * 32, 30, i);
-        add_tile(ID_REPCLOSE, Kind::Icon, 286, 32);
+        for (int i = 0; i < 8; ++i) add_tile(ID_REPRATE, Kind::Rate, 4 + i * 34, 32, i);
+        add_tile(ID_REPCLOSE, Kind::Icon, 278, 36);
+    } else if (p == PAGE_SEQ) {
+        add_tile(ID_MODE, Kind::Value, 4, 38);
+        /* The loop's length on the key; the window behind it has the tempo,
+         * the metronome, the count-in and the record quantize. */
+        add_tile(ID_TEMPO, Kind::Value, 45, 38);
+        add_tile(ID_GRIDRES, Kind::Value, 86, 40);
+        add_tile(ID_SWING, Kind::Value, 129, 42);
+        /* Held, POS opens the scene window: the encoder's way to it,
+         * the bar strip being a finger's. */
+        on_hold(add_tile(ID_POS, Kind::Value, 174, 42).btn, [](lv_event_t*) { scene_window_open(); });
+        add_tile(ID_REP, Kind::Value, 219, 38);
+        add_tile(ID_MUTE, Kind::Letter, 260, 26);
+        add_tile(ID_SOLO, Kind::Letter, 289, 26);
     } else {
-        add_tile(ID_MODE, Kind::Value, 28, 28);
-        if (p == PAGE_SEQ) {
-            add_tile(ID_REC, Kind::Dot, 58, 24);
-            add_tile(ID_DUB, Kind::Dot, 84, 24);
-            add_tile(ID_BPM, Kind::Value, 110, 32);
-            add_tile(ID_GRIDRES, Kind::Value, 144, 30);
-            add_tile(ID_SWING, Kind::Value, 176, 34);
-            /* Held, POS opens the scene window: the encoder's way to it,
-             * the bar strip being a finger's. */
-            on_hold(add_tile(ID_POS, Kind::Value, 212, 32).btn, [](lv_event_t*) { scene_window_open(); });
-            add_tile(ID_REP, Kind::Value, 246, 30);
-            add_tile(ID_MUTE, Kind::Letter, 278, 19);
-            add_tile(ID_SOLO, Kind::Letter, 299, 19);
-        } else {
-            add_tile(ID_SCOPE, Kind::Value, 58, 34);
-            add_tile(ID_NUDGE_M, Kind::Split, 94, 56);
-            add_tile(ID_VEL_M, Kind::Split, 152, 50);
-            add_tile(ID_LEN, Kind::Value, 204, 36);
-            add_tile(ID_QNT, Kind::Value, 242, 26);
-            add_tile(ID_CLIP, Kind::Value, 270, 48);
-        }
+        add_tile(ID_MODE, Kind::Value, 3, 34);
+        add_tile(ID_SCOPE, Kind::Value, 39, 38);
+        add_tile(ID_NUDGE_M, Kind::Split, 79, 60);
+        add_tile(ID_VEL_M, Kind::Split, 141, 56);
+        add_tile(ID_LEN, Kind::Value, 199, 40);
+        add_tile(ID_QNT, Kind::Value, 241, 30);
+        add_tile(ID_CLIP, Kind::Value, 273, 44);
     }
     s_builtPage = p;
 
     if (g) {
-        /* The editor after the keys, in the order the row reads. */
-        if (s_editor) {
-            lv_group_remove_obj(s_editor);
-            lv_group_add_obj(g, s_editor);
+        /* The view switch and the editor after the keys, in the order the
+         * screen reads. */
+        for (lv_obj_t* o : {s_switch, s_editor}) {
+            if (!o) continue;
+            lv_group_remove_obj(o);
+            lv_group_add_obj(g, o);
         }
         lv_obj_t* again = nullptr;
         for (int i = 0; i < s_tileCount && !again; ++i) {
@@ -584,7 +650,7 @@ void build_topbar()
             }
         }
         if (again) lv_group_focus_obj(again);
-        else if (focused && s_tileCount > 1) lv_group_focus_obj(s_tiles[1].btn);
+        else if (focused && s_tileCount) lv_group_focus_obj(s_tiles[0].btn);
     }
 }
 
@@ -619,45 +685,15 @@ void paint_topbar()
     auto* sq = seq();
     if (!sq) return;
     char buf[24];
-    const crosspad::TransportState st = crosspad::transportState();
-    const bool play = st != crosspad::TransportState::Stopped;
     for (int i = 0; i < s_tileCount; ++i) {
         Tile& t = s_tiles[i];
         switch (t.id) {
-            case ID_PLAY:
-                paint_tile(t, play ? LV_SYMBOL_STOP : LV_SYMBOL_PLAY, nullptr, play);
-                break;
             case ID_MODE:
                 paint_tile(t, "MODE", S.edit ? "EDIT" : "SEQ", S.edit);
                 break;
-            case ID_REC:
-            case ID_DUB: {
-                const bool rec = t.id == ID_REC;
-                const bool on = rec ? st == crosspad::TransportState::Recording
-                                    : st == crosspad::TransportState::Overdubbing;
-                /* Counting in: the take's key counts the beats down, amber --
-                 * the song's count-in when the take is the song's. */
-                uint8_t left = sq->getCountInLeft();
-                bool counting = left && (rec ? sq->getMode() != crosspad::SequencerMode::Overdub
-                                             : sq->getMode() == crosspad::SequencerMode::Overdub);
-                if (song_holds()) {
-                    auto* se = songs();
-                    left = se->countInBeatsLeft();
-                    counting = left && se->seqTake() == (rec ? crosspad::SyncTake::Record : crosspad::SyncTake::Overdub);
-                }
-                std::snprintf(buf, sizeof(buf), "%u", (unsigned)left);
-                paint_tile(t, rec ? "REC" : "DUB", counting ? buf : "", on || counting,
-                           counting ? C_AMBER : C_RED);
-                if (counting) lv_obj_add_flag(t.dot, LV_OBJ_FLAG_HIDDEN);
-                else          lv_obj_remove_flag(t.dot, LV_OBJ_FLAG_HIDDEN);
-                set_bg(t.dot, C_RED, on ? LV_OPA_COVER : 140);
-                break;
-            }
-            case ID_BPM:
-                std::snprintf(buf, sizeof(buf), "%d", (int)std::lround(sq->getBpm()));
-                /* Blue while a host's MIDI clock has the tempo. */
-                if (tempo_from_host()) paint_raw(t, "BPM", buf, C_INK, LV_OPA_COVER, C_HOST);
-                else                   paint_tile(t, "BPM", buf, S.popup == POP_TEMPO);
+            case ID_TEMPO:
+                std::snprintf(buf, sizeof(buf), "%db", loop_bars());
+                paint_tile(t, "LOOP", buf, S.popup == POP_TEMPO);
                 break;
             case ID_GRIDRES:
                 paint_tile(t, "GRID", RES_L[S.res], false);
@@ -745,39 +781,58 @@ void paint_topbar()
 }
 
 // ── drawing ────────────────────────────────────────────────────────────────
+// The helpers take design pixels from the object's corner and draw display
+// pixels (cp_scale.h): the same picture at any UI scale.
+
+float ds(float v) { return v * cp_ui_scale(); }
+
+/* The screen is drawn a stripe at a time and each calls the editor's whole
+ * drawing: what is outside the stripe must not become a draw task. */
+bool in_stripe(const lv_layer_t* layer, const lv_area_t& a)
+{
+    const lv_area_t& c = layer->_clip_area;
+    return a.x1 <= c.x2 && a.x2 >= c.x1 && a.y1 <= c.y2 && a.y2 >= c.y1;
+}
 
 void fill(lv_layer_t* layer, const lv_area_t* o, float x, float y, float w, float h, lv_color_t c, lv_opa_t opa,
           int32_t radius)
 {
+    lv_area_t a = {(int32_t)(o->x1 + ds(x)), (int32_t)(o->y1 + ds(y)), (int32_t)(o->x1 + ds(x + w)) - 1,
+                   (int32_t)(o->y1 + ds(y + h)) - 1};
+    if (a.x2 < a.x1) a.x2 = a.x1;
+    if (!in_stripe(layer, a)) return;
     lv_draw_rect_dsc_t d;
     lv_draw_rect_dsc_init(&d);
     d.bg_color = c;
     d.bg_opa = opa;
-    d.radius = radius;
-    lv_area_t a = {(int32_t)(o->x1 + x), (int32_t)(o->y1 + y), (int32_t)(o->x1 + x + w) - 1,
-                   (int32_t)(o->y1 + y + h) - 1};
-    if (a.x2 < a.x1) a.x2 = a.x1;
+    d.radius = cp_s(radius);
     lv_draw_rect(layer, &d, &a);
 }
 
 void frame(lv_layer_t* layer, const lv_area_t* o, float x, float y, float w, float h, lv_color_t c, int32_t bw,
            int32_t radius)
 {
+    lv_area_t a = {(int32_t)(o->x1 + ds(x)), (int32_t)(o->y1 + ds(y)), (int32_t)(o->x1 + ds(x + w)) - 1,
+                   (int32_t)(o->y1 + ds(y + h)) - 1};
+    if (!in_stripe(layer, a)) return;
     lv_draw_rect_dsc_t d;
     lv_draw_rect_dsc_init(&d);
     d.bg_opa = LV_OPA_TRANSP;
     d.border_color = c;
-    d.border_width = bw;
+    d.border_width = cp_s(bw);
     d.border_opa = LV_OPA_COVER;
-    d.radius = radius;
-    lv_area_t a = {(int32_t)(o->x1 + x), (int32_t)(o->y1 + y), (int32_t)(o->x1 + x + w) - 1,
-                   (int32_t)(o->y1 + y + h) - 1};
+    d.radius = cp_s(radius);
     lv_draw_rect(layer, &d, &a);
 }
 
 void label(lv_layer_t* layer, const lv_area_t* o, int32_t x, int32_t y, int32_t w, const char* s,
            const lv_font_t* f, lv_color_t c, lv_text_align_t align)
 {
+    lv_area_t a = {o->x1 + cp_s(x), o->y1 + cp_s(y), o->x1 + cp_s(x + w) - 1,
+                   o->y1 + cp_s(y) + lv_font_get_line_height(f)};
+    lv_area_t wrapped = a;      // a long name goes on under it
+    wrapped.y2 += 2 * lv_font_get_line_height(f);
+    if (!in_stripe(layer, wrapped)) return;
     lv_draw_label_dsc_t d;
     lv_draw_label_dsc_init(&d);
     d.font = f;
@@ -785,7 +840,6 @@ void label(lv_layer_t* layer, const lv_area_t* o, int32_t x, int32_t y, int32_t 
     d.text = s;
     d.text_local = 1;
     d.align = align;
-    lv_area_t a = {o->x1 + x, o->y1 + y, o->x1 + x + w - 1, o->y1 + y + lv_font_get_line_height(f)};
     lv_draw_label(layer, &d, &a);
 }
 
@@ -794,25 +848,14 @@ void line(lv_layer_t* layer, const lv_area_t* o, float x1, float y1, float x2, f
     lv_draw_line_dsc_t d;
     lv_draw_line_dsc_init(&d);
     d.color = c;
-    d.width = w;
+    d.width = cp_s(w);
     d.round_start = 1;
     d.round_end = 1;
-    d.p1.x = (lv_value_precise_t)(o->x1 + x1);
-    d.p1.y = (lv_value_precise_t)(o->y1 + y1);
-    d.p2.x = (lv_value_precise_t)(o->x1 + x2);
-    d.p2.y = (lv_value_precise_t)(o->y1 + y2);
+    d.p1.x = (lv_value_precise_t)(o->x1 + ds(x1));
+    d.p1.y = (lv_value_precise_t)(o->y1 + ds(y1));
+    d.p2.x = (lv_value_precise_t)(o->x1 + ds(x2));
+    d.p2.y = (lv_value_precise_t)(o->y1 + ds(y2));
     lv_draw_line(layer, &d);
-}
-
-lv_point_t local_point(lv_event_t* e, lv_obj_t* obj)
-{
-    lv_point_t p = {0, 0};
-    lv_area_t a;
-    if (lv_indev_t* in = lv_event_get_indev(e)) lv_indev_get_point(in, &p);
-    lv_obj_get_coords(obj, &a);
-    p.x -= a.x1;
-    p.y -= a.y1;
-    return p;
 }
 
 bool from_encoder(lv_event_t* e)
@@ -859,7 +902,7 @@ float playhead()
 // ── the bar strip ──────────────────────────────────────────────────────────
 
 constexpr int32_t PB_X = 24;
-constexpr int32_t PB_W = 272;
+int32_t PB_W = 272;                   ///< the strip: s_W - 48
 
 /// The scene's short name for the strip's left end: S1, S1>2 or T1.
 void scene_tag(char* buf, size_t n)
@@ -884,7 +927,7 @@ void posbar_draw(lv_event_t* e)
     const bool pendingScene = sq && sq->getActiveScene() != sq->getPendingScene();
     label(layer, &o, 1, 1, 22, buf, F8, pendingScene ? C_RED : C_INK, LV_TEXT_ALIGN_LEFT);
     std::snprintf(buf, sizeof(buf), "%d.4", loop);
-    label(layer, &o, 298, 1, 21, buf, F8, C_INK, LV_TEXT_ALIGN_RIGHT);
+    label(layer, &o, s_W - 22, 1, 21, buf, F8, C_INK, LV_TEXT_ALIGN_RIGHT);
     const float sw = (float)PB_W / loop;
     const float ph = playhead();
     const int pb = ph >= 0 ? (int)(ph / TBAR) : -1;
@@ -900,7 +943,7 @@ void posbar_draw(lv_event_t* e)
 
 void posbar_click(lv_event_t* e)
 {
-    const lv_point_t p = local_point(e, s_posbar);
+    const lv_point_t p = cp_touch_in(s_posbar);
     /* The ends are the scene's: its name and its length open the window
      * with everything the screen had before. */
     if (p.x < PB_X || p.x >= PB_X + PB_W) { scene_window_open(); return; }
@@ -914,9 +957,13 @@ void posbar_click(lv_event_t* e)
 
 // ── the ruler ──────────────────────────────────────────────────────────────
 
-float rack_sx(int i) { return 95 + (i / 4) * 56.5f + (i % 4) * 13.5f; }
+/* STEP's sixteen cells from x 95, 12 wide, spread over what is right of the
+ * lane names (222 px on the design). */
+float rack_k() { return (float)(s_W - 98) / 222.0f; }
+float rack_sx(int i) { return 95 + ((i / 4) * 56.5f + (i % 4) * 13.5f) * rack_k(); }
+float rack_cw() { return 12.0f * rack_k(); }
 constexpr int32_t X0 = 44;
-constexpr int32_t GW = 274;
+int32_t GW = 274;                     ///< GRID's bar: s_W - 46
 
 /// The sixteenth under the playhead in the bar on show, or -1.
 int cur16()
@@ -926,6 +973,11 @@ int cur16()
     return (int)(std::fmod(ph, (float)TBAR) / T16);
 }
 
+/* The view switch: three keys of 14 px, GRID (piano-roll bars), STEP (four
+ * keys), PAD (one row of big steps). */
+constexpr int32_t VK_W = 14;
+float vk_x(int v) { return 1 + v * VK_W; }
+
 void header_draw(lv_event_t* e)
 {
     lv_layer_t* layer = lv_event_get_layer(e);
@@ -934,17 +986,25 @@ void header_draw(lv_event_t* e)
     char buf[40];
     const bool rack = S.view == VIEW_STEP;
     fill(layer, &o, 0, 0, 43, 16, C_GRID, LV_OPA_COVER, 0);
-    /* GRID (piano-roll bars) | STEP (four keys) */
-    fill(layer, &o, 1, 1, 20, 14, rack ? C_KEY : C_LIME, LV_OPA_COVER, 3);
-    fill(layer, &o, 22, 1, 20, 14, rack ? C_LIME : C_KEY, LV_OPA_COVER, 3);
-    const lv_color_t gi = rack ? C_DIM : C_BG, si = rack ? C_BG : C_DIM;
-    fill(layer, &o, 5, 4, 5, 2, gi, LV_OPA_COVER, 0);
-    fill(layer, &o, 9, 7, 8, 2, gi, LV_OPA_COVER, 0);
-    fill(layer, &o, 6, 10, 4, 2, gi, LV_OPA_COVER, 0);
-    for (int k = 0; k < 4; ++k) fill(layer, &o, 26 + k * 3.5f, 5, 2.5f, 6, si, k % 2 ? 115 : LV_OPA_COVER, 0);
+    for (int v = 0; v < VIEW_COUNT; ++v)
+        fill(layer, &o, vk_x(v), 1, VK_W - 1, 14, S.view == v ? C_LIME : C_KEY, LV_OPA_COVER, 3);
+    auto ink = [](int v) { return S.view == v ? C_BG : C_DIM; };
+    const float g = vk_x(VIEW_GRID), st = vk_x(VIEW_STEP), pd = vk_x(VIEW_PAD);
+    fill(layer, &o, g + 2, 4, 4, 2, ink(VIEW_GRID), LV_OPA_COVER, 0);
+    fill(layer, &o, g + 5, 7, 6, 2, ink(VIEW_GRID), LV_OPA_COVER, 0);
+    fill(layer, &o, g + 3, 10, 3, 2, ink(VIEW_GRID), LV_OPA_COVER, 0);
+    for (int k = 0; k < 4; ++k) fill(layer, &o, st + 2 + k * 2.5f, 5, 1.5f, 6, ink(VIEW_STEP), k % 2 ? 115 : LV_OPA_COVER, 0);
+    for (int k = 0; k < 2; ++k) fill(layer, &o, pd + 2 + k * 5, 4, 4, 8, ink(VIEW_PAD), k ? 115 : LV_OPA_COVER, 1);
 
     const int c16 = cur16();
-    if (!rack) {
+    if (S.view == VIEW_PAD) {
+        /* The pad on show, as big as the ruler takes it. */
+        std::snprintf(buf, sizeof(buf), "PAD %d  %s", S.lane + 1, s_laneName[S.lane]);
+        label(layer, &o, 47, 3, 200, buf, F10, audible(S.lane) ? C_TEXT : C_DIM, LV_TEXT_ALIGN_LEFT);
+        const int cell = (int)((S.selT - S.bar * TBAR) / u_ticks());
+        std::snprintf(buf, sizeof(buf), "%d / %d", cell + 1, RES_STEPS[S.res]);
+        label(layer, &o, s_W - 58, 4, 54, buf, F8, C_DIM, LV_TEXT_ALIGN_RIGHT);
+    } else if (!rack) {
         for (int b = 0; b < 4; ++b) {
             std::snprintf(buf, sizeof(buf), "%d.%d", S.bar + 1, b + 1);
             fill(layer, &o, X0 + b * GW / 4.0f, 0, 1, 16, C_LINE2, LV_OPA_COVER, 0);
@@ -955,7 +1015,7 @@ void header_draw(lv_event_t* e)
         const int nud = cur ? cur->t - S.selT : 0;
         if (nud) std::snprintf(buf, sizeof(buf), "%d.%d.%d %s%d", S.bar + 1, sel16 / 4 + 1, sel16 % 4 + 1, nud > 0 ? "+" : "", nud);
         else     std::snprintf(buf, sizeof(buf), "%d.%d.%d", S.bar + 1, sel16 / 4 + 1, sel16 % 4 + 1);
-        label(layer, &o, 262, 4, 54, buf, F8, nud ? C_AMBER : C_DIM, LV_TEXT_ALIGN_RIGHT);
+        label(layer, &o, s_W - 58, 4, 54, buf, F8, nud ? C_AMBER : C_DIM, LV_TEXT_ALIGN_RIGHT);
     } else {
         fill(layer, &o, 45, 1, 46, 14, C_KEY, LV_OPA_COVER, 3);
         /* The page as two numbers: the body font draws "PADS 1-8" wider than
@@ -969,20 +1029,30 @@ void header_draw(lv_event_t* e)
     }
 }
 
-void header_click(lv_event_t* e)
+void set_view(int v)
 {
-    const lv_point_t p = local_point(e, s_header);
-    if (p.x < 21) { reselect([] { S.view = VIEW_GRID; }); }
-    else if (p.x < 43) { reselect([] { S.view = VIEW_STEP; }); S.rackPage = S.lane >= 8; }
-    else if (S.view == VIEW_STEP && p.x < 92) { S.rackPage = !S.rackPage; }
-    else return;
+    reselect([v] { S.view = v; });
+    if (v == VIEW_STEP) S.rackPage = S.lane >= 8;
     request_rebuild();
+}
+
+/// The encoder is on the switch: a click is the next view. A finger picks one.
+void switch_click(lv_event_t* e)
+{
+    if (from_encoder(e)) set_view((S.view + 1) % VIEW_COUNT);
+    else set_view(std::clamp<int>((cp_touch_in(s_header).x - 1) / VK_W, 0, VIEW_COUNT - 1));
+}
+
+void header_click(lv_event_t*)
+{
+    const lv_point_t p = cp_touch_in(s_header);
+    if (S.view == VIEW_STEP && p.x < 92) { S.rackPage = !S.rackPage; request_rebuild(); }
 }
 
 // ── the editor ─────────────────────────────────────────────────────────────
 
-constexpr float RH  = 11.5f;   ///< GRID: 16 rows in 184 px
-constexpr float RH2 = 23.0f;   ///< STEP: 8 rows in 184 px
+float RH  = 9.0f;    ///< GRID: 16 rows in the editor's 144 px (ed_h())
+float RH2 = 18.0f;   ///< STEP: 8 rows in it
 float row_y(int l) { return (NL - 1 - l) * RH; }   // pad 1 at the bottom, as under the hand
 
 bool editor_editing()
@@ -1072,22 +1142,151 @@ void draw_rack(lv_layer_t* layer, const lv_area_t* o)
             const float x = rack_sx(i);
             const lv_color_t bg = n ? (on ? C_LIME : C_LINE3) : ((i / 4) % 2 ? C_TINT : C_LINE);
             const lv_opa_t opa = n && on ? (lv_opa_t)(115 + 140 * n->vel / 127) : (lv_opa_t)LV_OPA_COVER;
-            fill(layer, o, x, y + 1, 12, RH2 - 3, bg, opa, 2);
-            fill(layer, o, x, y + RH2 - 4, 12, 2, lv_color_black(), 64, 0);
+            fill(layer, o, x, y + 1, rack_cw(), RH2 - 3, bg, opa, 2);
+            fill(layer, o, x, y + RH2 - 4, rack_cw(), 2, lv_color_black(), 64, 0);
             fill(layer, o, x + 3.5f, y + 4, 5, 2, n ? C_INK : lv_color_white(), n ? 115 : 26, 1);
             if (n) {
                 const int nud = n->t - gt;
                 if (nud) {
                     float dx = nud / 3.0f;
                     dx = std::max(-4.0f, std::min(4.0f, dx));
-                    fill(layer, o, x + 4.5f + dx, y + RH2 - 9, 3, 3, C_AMBER, LV_OPA_COVER, LV_RADIUS_CIRCLE);
+                    fill(layer, o, x + rack_cw() / 2 - 1.5f + dx, y + RH2 - 9, 3, 3, C_AMBER, LV_OPA_COVER, LV_RADIUS_CIRCLE);
                 }
-                if (n == cur) frame(layer, o, x - 1, y, 14, RH2 - 1, C_TEXT, 1, 2);
-                else if (S.edit && in_scope(*n)) frame(layer, o, x - 1, y, 14, RH2 - 1, C_LIME, 1, 2);
+                if (n == cur) frame(layer, o, x - 1, y, rack_cw() + 2, RH2 - 1, C_TEXT, 1, 2);
+                else if (S.edit && in_scope(*n)) frame(layer, o, x - 1, y, rack_cw() + 2, RH2 - 1, C_LIME, 1, 2);
             } else if (editor_editing() && l == S.lane && S.selT == gt) {
-                frame(layer, o, x - 1, y, 14, RH2 - 1, C_TEXT, 1, 2);
+                frame(layer, o, x - 1, y, rack_cw() + 2, RH2 - 1, C_TEXT, 1, 2);
             }
-            if (i == c16) frame(layer, o, x - 1, y, 14, RH2 - 1, C_GREEN, 1, 2);
+            if (i == c16) frame(layer, o, x - 1, y, rack_cw() + 2, RH2 - 1, C_GREEN, 1, 2);
+        }
+    }
+}
+
+/* ── PAD: one pad's steps for the encoder, the whole sequence under them ──
+ *
+ * The bar on show at the grid's resolution, in two rows of half a bar, big
+ * enough to read across the room; a turn moves the cursor a step and on into
+ * the next bar, a click puts a note in or takes it out (EDIT: selects it).
+ * Which pad: a pad hit, or a tap in the overview. Under it, what the note
+ * under the cursor is, and every pad over the whole loop in small. */
+constexpr float PV_X   = 4;
+constexpr float PV_Y   = 2;
+constexpr float PV_GAP = 4;
+float PV_W  = 312;                                  ///< s_W - 8
+float PV_RH = 34;                                   ///< a row of steps, in the editor's 144 px
+float pv_info_y() { return PV_Y + 2 * PV_RH + PV_GAP + 3; }
+float ov_y() { return pv_info_y() + 16; }           ///< the overview
+float ov_h() { return ed_h() - ov_y() - 2; }
+
+int   pv_cells() { return RES_STEPS[S.res]; }
+int   pv_per_row() { return pv_cells() / 2; }
+float pv_cw() { return PV_W / pv_per_row(); }
+float pv_cell_x(int i) { return PV_X + (i % pv_per_row()) * pv_cw(); }
+float pv_cell_y(int i) { return PV_Y + (i / pv_per_row()) * (PV_RH + PV_GAP); }
+
+/// The step the playhead is in, in the bar on show, or -1.
+int pv_cur()
+{
+    const float ph = playhead();
+    if (ph < 0 || (int)(ph / TBAR) != S.bar) return -1;
+    return (int)(std::fmod(ph, (float)TBAR) / u_ticks());
+}
+
+/// The overview's playhead, editor-local x; -1 when stopped.
+int32_t ov_head_x()
+{
+    const float ph = playhead();
+    if (ph < 0) return -1;
+    return (int32_t)(PV_X + ph / (float)loop_ticks() * PV_W);
+}
+
+void draw_overview(lv_layer_t* layer, const lv_area_t* o)
+{
+    const int loop = loop_bars();
+    const float bw = PV_W / loop, rh = ov_h() / NL;
+    const float lt = (float)loop_ticks();
+    fill(layer, o, PV_X, ov_y(), PV_W, ov_h(), C_GRID, LV_OPA_COVER, 2);
+    fill(layer, o, PV_X, ov_y() + (NL - 1 - S.lane) * rh, PV_W, rh, C_LINE, LV_OPA_COVER, 0);
+    for (int b = 1; b < loop; ++b) fill(layer, o, PV_X + b * bw, ov_y(), 1, ov_h(), C_LINE2, LV_OPA_COVER, 0);
+    for (uint16_t i = 0; i < s_noteCount; ++i) {
+        const Note& n = s_notes[i];
+        const float w = std::max(2.0f, n.len / lt * PV_W);
+        const bool sel = n.pad == S.lane;
+        fill(layer, o, PV_X + n.t / lt * PV_W, ov_y() + (NL - 1 - n.pad) * rh, w, std::max(1.0f, rh - 1),
+             sel ? C_LIME : C_NOTE, audible(n.pad) ? LV_OPA_COVER : 77, 0);
+    }
+    frame(layer, o, PV_X + S.bar * bw, ov_y(), bw, ov_h(), C_TEXT, 1, 2);
+    const int32_t hx = ov_head_x();
+    if (hx >= 0) fill(layer, o, (float)hx, ov_y(), 1, ov_h(), C_GREEN, LV_OPA_COVER, 0);
+}
+
+void draw_pad(lv_layer_t* layer, const lv_area_t* o)
+{
+    char buf[48];
+    const int cells = pv_cells(), u = u_ticks();
+    const int32_t base = S.bar * TBAR;
+    const float cw = pv_cw();
+    const bool on = audible(S.lane);
+    const Note* cur = cur_note();
+    const int pc = pv_cur();
+    for (int i = 0; i < cells; ++i) {
+        const int32_t gt = base + i * u;
+        const float x = pv_cell_x(i), y = pv_cell_y(i);
+        const int beat = (i * u) / PPQ;
+        const int idx = lane_find(S.lane, gt, false);
+        const Note* n = idx >= 0 ? &s_notes[idx] : nullptr;
+        const lv_color_t bg = n ? (on ? C_LIME : C_LINE3) : (beat % 2 ? C_TINT : C_LINE);
+        const lv_opa_t opa = n && on ? (lv_opa_t)(115 + 140 * n->vel / 127) : (lv_opa_t)LV_OPA_COVER;
+        fill(layer, o, x + 1, y, cw - 3, PV_RH, bg, opa, 4);
+        if (n) {
+            /* The velocity as a bar along the bottom, the nudge as a dot. */
+            fill(layer, o, x + 3, y + PV_RH - 5, (cw - 7) * n->vel / 127.0f, 3, C_INK, 150, 1);
+            const int nud = n->t - gt;
+            if (nud) {
+                const float dx = std::max(-(cw / 2 - 4), std::min(cw / 2 - 4, nud / 2.0f));
+                fill(layer, o, x + cw / 2 - 2 + dx, y + 4, 4, 4, C_AMBER, LV_OPA_COVER, LV_RADIUS_CIRCLE);
+            }
+        }
+        if ((i * u) % PPQ == 0) {
+            std::snprintf(buf, sizeof(buf), "%d", beat + 1);
+            label(layer, o, (int32_t)x + 4, (int32_t)y + 3, 12, buf, F8, n && on ? C_INK : C_DIM, LV_TEXT_ALIGN_LEFT);
+        }
+        if (i == pc) frame(layer, o, x + 1, y, cw - 3, PV_RH, C_GREEN, 2, 4);
+        if ((n && n == cur) || (editor_editing() && S.selT == gt))
+            frame(layer, o, x, y - 1, cw - 1, PV_RH + 2, C_TEXT, 1, 4);
+    }
+
+    if (cur) {
+        int li = -1;
+        for (int k = 0; k < 5; ++k) if (LENS[k] == cur->len) li = k;
+        char len[12];
+        if (li >= 0) std::snprintf(len, sizeof(len), "%s", LEN_L[li]);
+        else         std::snprintf(len, sizeof(len), "%d", (int)cur->len);
+        const int nud = cur->t - snap_cell(cur->t);
+        std::snprintf(buf, sizeof(buf), "VEL %u    LEN %s    NUDGE %s%d", (unsigned)cur->vel, len, nud > 0 ? "+" : "", nud);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%s", S.edit ? "no note here" : "click: note in / out");
+    }
+    label(layer, o, (int32_t)PV_X + 2, (int32_t)pv_info_y(), 300, buf, F10, cur ? C_TEXT : C_DIM, LV_TEXT_ALIGN_LEFT);
+    draw_overview(layer, o);
+}
+
+/// A tap in PAD: a step of the pad, or a bar and a pad in the overview.
+void pad_click(lv_point_t p)
+{
+    if (p.y >= ov_y()) {
+        const int loop = loop_bars();
+        const int b = (int)((p.x - PV_X) / (PV_W / loop));
+        const int l = NL - 1 - (int)((p.y - ov_y()) / (ov_h() / NL));
+        if (b >= 0 && b < loop) { set_bar(b); S.follow = !running(); }
+        if (l >= 0 && l < NL) S.lane = l;
+        return;
+    }
+    for (int i = 0; i < pv_cells(); ++i) {
+        const float x = pv_cell_x(i), y = pv_cell_y(i);
+        if (p.x >= x && p.x < x + pv_cw() && p.y >= y && p.y < y + PV_RH) {
+            tap_cell(S.lane, S.bar * TBAR + i * u_ticks(), false, !S.edit);
+            return;
         }
     }
 }
@@ -1097,12 +1296,13 @@ void editor_draw(lv_event_t* e)
     lv_layer_t* layer = lv_event_get_layer(e);
     lv_area_t o;
     lv_obj_get_coords(static_cast<lv_obj_t*>(lv_event_get_target(e)), &o);
-    if (S.view == VIEW_STEP) draw_rack(layer, &o);
-    else                     draw_grid(layer, &o);
-    if (lv_tick_get() < S.flashUntil) fill(layer, &o, X0, 0, GW, 184, C_GREEN, 20, 0);
+    if (S.view == VIEW_STEP)     draw_rack(layer, &o);
+    else if (S.view == VIEW_PAD) draw_pad(layer, &o);
+    else                         draw_grid(layer, &o);
+    if (lv_tick_get() < S.flashUntil) fill(layer, &o, X0, 0, GW, ed_h(), C_GREEN, 20, 0);
     /* The encoder is on the editor: a ring, lime while it moves the cursor. */
     if (lv_obj_has_state(s_editor, LV_STATE_FOCUS_KEY))
-        frame(layer, &o, 0, 0, 320, 184, editor_editing() ? C_LIME : lv_color_white(), 2, 0);
+        frame(layer, &o, 0, 0, s_W, ed_h(), editor_editing() ? C_LIME : lv_color_white(), 2, 0);
 }
 
 /// The encoder turned on the editor: the cursor a cell on, into the next pad
@@ -1113,9 +1313,20 @@ void editor_key(lv_event_t* e)
     const int d = key == LV_KEY_RIGHT || key == LV_KEY_UP ? 1 : (key == LV_KEY_LEFT || key == LV_KEY_DOWN ? -1 : 0);
     if (!d) return;
     const bool rack = S.view == VIEW_STEP;
-    const int u = rack ? T16 : u_ticks();
+    const int u = cell_ticks();
     const int cells = TBAR / u;
     int c = (int)((S.selT - S.bar * TBAR) / u) + d;
+    if (S.view == VIEW_PAD) {
+        /* One pad: past the bar's end into the next bar, round the loop. */
+        int bar = S.bar;
+        if (c >= cells) { c = 0; bar = (bar + 1) % loop_bars(); }
+        if (c < 0)      { c = cells - 1; bar = (bar + loop_bars() - 1) % loop_bars(); }
+        if (bar != S.bar) S.follow = !running();
+        S.bar = bar;
+        S.selT = bar * TBAR + c * u;
+        request_rebuild();
+        return;
+    }
     int lane = S.lane;
     if (c >= cells) { c = 0; lane = (lane + 1) % NL; }
     if (c < 0)      { c = cells - 1; lane = (lane + NL - 1) % NL; }
@@ -1130,13 +1341,16 @@ void editor_click(lv_event_t* e)
     if (from_encoder(e)) {
         /* In edit mode (LVGL put it there on the first click): the cell under
          * the cursor, as a finger would tap it. */
-        if (S.view == VIEW_STEP) tap_cell(S.lane, S.selT, true, !S.edit);
-        else                     tap_cell(S.lane, S.selT, false, false);
+        if (S.view == VIEW_STEP)     tap_cell(S.lane, S.selT, true, !S.edit);
+        else if (S.view == VIEW_PAD) tap_cell(S.lane, S.selT, false, !S.edit);
+        else                         tap_cell(S.lane, S.selT, false, false);
         request_rebuild();
         return;
     }
-    const lv_point_t p = local_point(e, s_editor);
-    if (S.view == VIEW_GRID) {
+    const lv_point_t p = cp_touch_in(s_editor);
+    if (S.view == VIEW_PAD) {
+        pad_click(p);
+    } else if (S.view == VIEW_GRID) {
         const int l = NL - 1 - (int)(p.y / RH);
         if (l < 0 || l >= NL) return;
         if (p.x < 43) { S.lane = l; request_rebuild(); return; }
@@ -1156,7 +1370,7 @@ void editor_click(lv_event_t* e)
         else {
             for (int i = 0; i < 16; ++i) {
                 const float x = rack_sx(i);
-                if (p.x >= x - 0.75f && p.x < x + 12.75f) {
+                if (p.x >= x - 0.75f && p.x < x + rack_cw() + 0.75f) {
                     tap_cell(l, S.bar * TBAR + i * T16, true, !S.edit);
                     break;
                 }
@@ -1170,10 +1384,18 @@ void editor_click(lv_event_t* e)
 /// enters edit mode, turns move the cursor, a click places, a hold leaves.
 lv_obj_t* editable_box(lv_obj_t* parent)
 {
+    /* A plain object the encoder edits: lv_obj's own class under it, so the
+     * object is an lv_obj to LVGL's type checks (with LV_USE_ASSERT_OBJ, as
+     * the PC simulator builds, a copy of lv_obj_class with no base failed
+     * them on the first layout). No constructor, destructor or event handler
+     * of its own: the base class's run. */
     static lv_obj_class_t cls;
     if (cls.instance_size == 0) {
         cls = lv_obj_class;
-        cls.base_class = lv_obj_class.base_class;
+        cls.base_class = &lv_obj_class;
+        cls.constructor_cb = nullptr;
+        cls.destructor_cb = nullptr;
+        cls.event_cb = nullptr;
         cls.editable = LV_OBJ_CLASS_EDITABLE_TRUE;
         cls.name = "seq_editor";
     }
@@ -1195,7 +1417,7 @@ lv_obj_t* pop_btn(lv_obj_t* panel, int32_t x, int32_t y, int32_t w, int32_t h, c
 void pop_row_label(lv_obj_t* panel, int32_t y, int32_t h, const char* s)
 {
     lv_obj_t* t = text(panel, s, F10, C_DIM);
-    lv_obj_set_pos(t, 10, y + (h - 12) / 2);
+    lv_obj_set_pos(t, CP_S(10), CP_S(y + (h - 12) / 2));
 }
 
 /// The value the encoder turns in a window: clicked, a turn is a step.
@@ -1227,16 +1449,15 @@ void pop_value_row(lv_obj_t* panel, const char* key, const char* val, int idM, i
     lv_obj_center(text(m, LV_SYMBOL_MINUS, F14, C_TEXT));
     lv_obj_t* v = editable_box(panel);
     lv_obj_remove_style_all(v);
-    lv_obj_set_pos(v, 114, 36);
-    lv_obj_set_size(v, 66, 28);
+    lv_obj_set_pos(v, CP_S(114), CP_S(36));
+    lv_obj_set_size(v, CP_S(66), CP_S(28));
     lv_obj_set_style_bg_color(v, C_BG, 0);
     lv_obj_set_style_bg_opa(v, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(v, 6, 0);
-    lv_obj_set_style_border_color(v, lv_color_white(), 0);
-    lv_obj_set_style_border_width(v, 2, 0);
-    lv_obj_set_style_border_color(v, C_LIME, LV_STATE_EDITED);
-    lv_obj_set_style_outline_color(v, lv_color_white(), LV_STATE_FOCUS_KEY);
-    lv_obj_set_style_outline_width(v, 2, LV_STATE_FOCUS_KEY);
+    lv_obj_set_style_radius(v, CP_S(6), 0);
+    lv_obj_set_style_border_color(v, crosspad_gui::kNavPicked, 0);
+    lv_obj_set_style_border_width(v, CP_S(2), 0);
+    crosspad_gui::nav_focus_ring(v, lv_color_white());
+    lv_obj_set_style_outline_color(v, C_LIME, static_cast<uint32_t>(LV_STATE_FOCUS_KEY) | LV_STATE_EDITED);
     lv_obj_remove_flag(v, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_user_data(v, UD(idVal, 0));
     lv_obj_add_event_cb(v, value_key, LV_EVENT_KEY, nullptr);
@@ -1248,20 +1469,20 @@ void pop_value_row(lv_obj_t* panel, const char* key, const char* val, int idM, i
 
 lv_obj_t* pop_panel(int32_t y, int32_t h, const char* title, const char* sub)
 {
-    lv_obj_t* ov = button(s_pop, 0, 40, 320, 200, lv_color_hex(0x0A0B0D), 184, 0, UD(ID_POP_CLOSE, 0), nullptr);
+    lv_obj_t* ov = button(s_pop, 0, 0, s_W, s_H, lv_color_hex(0x0A0B0D), 184, 0, UD(ID_POP_CLOSE, 0), nullptr);
     (void)ov;
-    lv_obj_t* p = box(s_pop, 8, y, 304, h, C_GRID, LV_OPA_COVER, 8);
+    lv_obj_t* p = box(s_pop, (s_W - 304) / 2, y + (s_H - SCREEN_H) / 2, 304, h, C_GRID, LV_OPA_COVER, 8);
     lv_obj_set_style_border_color(p, C_LINE, 0);
-    lv_obj_set_style_border_width(p, 1, 0);
-    lv_obj_set_style_shadow_width(p, 24, 0);
+    lv_obj_set_style_border_width(p, CP_S(1), 0);
+    lv_obj_set_style_shadow_width(p, CP_S(24), 0);
     lv_obj_set_style_shadow_color(p, lv_color_black(), 0);
     lv_obj_set_style_shadow_opa(p, 128, 0);
     lv_obj_add_flag(p, LV_OBJ_FLAG_CLICKABLE);   // a tap inside the panel does not close it
     lv_obj_t* t = text(p, title, F14, C_TEXT);
-    lv_obj_set_pos(t, 10, 8);
+    lv_obj_set_pos(t, CP_S(10), CP_S(8));
     if (sub) {
         lv_obj_t* s = text(p, sub, F10, C_AMBER);
-        lv_obj_set_pos(s, 66, 11);
+        lv_obj_set_pos(s, CP_S(66), CP_S(11));
     }
     lv_obj_t* done = button(p, 250, 6, 46, 22, C_LIME, LV_OPA_COVER, 6, UD(ID_POP_CLOSE, 0), s_popGroup);
     lv_obj_center(text(done, LV_SYMBOL_OK " Done", F10, C_BG));
@@ -1290,21 +1511,10 @@ void groove_draw(lv_event_t* e)
 /// A window has the encoder while it is open; the screen gets it back.
 void pop_group_open()
 {
-    lv_indev_t* enc = encoder();
-    if (s_popGroup || !enc || !main_group()) return;
-    s_popGroup = lv_group_create();
-    lv_indev_set_group(enc, s_popGroup);
+    if (!s_popGroup) s_popGroup = crosspad_gui::nav_group_open();
 }
 
-void pop_group_close()
-{
-    if (!s_popGroup) return;
-    if (lv_indev_t* enc = encoder()) {
-        if (lv_indev_get_group(enc) == s_popGroup) lv_indev_set_group(enc, main_group());
-    }
-    lv_group_delete_deferred(s_popGroup);   // the click that closed it is still being read
-    s_popGroup = nullptr;
-}
+void pop_group_close() { crosspad_gui::nav_group_close(s_popGroup); }
 
 void build_popup()
 {
@@ -1325,7 +1535,7 @@ void build_popup()
     char buf[48];
 
     if (S.popup == POP_TEMPO) {
-        lv_obj_t* p = pop_panel(42, 196, "Tempo", tempo_from_host() ? "HOST CLOCK" : nullptr);
+        lv_obj_t* p = pop_panel(2, 196, "Tempo", tempo_from_host() ? "HOST CLOCK" : nullptr);
         std::snprintf(buf, sizeof(buf), "%.1f", (double)sq->getBpm());
         pop_value_row(p, "BPM", buf, ID_BPM_M, ID_BPM_P, ID_BPM_VAL);
         lv_obj_t* tap = pop_btn(p, 218, 36, 76, 28, "TAP", S.ntaps > 0, C_AMBER, false, UD(ID_TAP, 0));
@@ -1357,11 +1567,9 @@ void build_popup()
                 const int bars = crosspad::transportCountInBars();
                 for (int i = 0; i < 3; ++i) pop_btn(p, x + i * 65, y, 62, 22, ci[i], i == bars, C_LIME, false, UD(ID_COUNTIN, i));
             } else if (r == 3) {
-                using Q = crosspad::Quantization;
-                static const char* const q[4] = {"OFF", "1/8", "1/16", "1/32"};
-                static const Q qv[4] = {Q::Off, Q::Eighth, Q::Sixteenth, Q::ThirtySecond};
-                for (int i = 0; i < 4; ++i)
-                    pop_btn(p, x + i * 49, y, 46, 22, q[i], qv[i] == sq->getQuantization(), C_LIME, false, UD(ID_RECQ, i));
+                for (int i = 0; i < kRecQ; ++i)
+                    pop_btn(p, x + i * 30, y, 28, 22, RECQ_L[i], RECQ_V[i] == sq->getQuantization(), C_LIME, false,
+                            UD(ID_RECQ, i));
             } else {
                 static const char* const st[3] = {"50%", "75%", "100%"};
                 static const uint8_t sv[3] = {50, 75, 100};
@@ -1375,8 +1583,8 @@ void build_popup()
         const uint16_t pads = sq->getSwingPads();
         int onePad = -1;
         for (int i = 0; i < NL; ++i) if (pads == (1u << i)) onePad = i;
-        std::snprintf(buf, sizeof(buf), "%s  -  %s", RES_L[ri], onePad >= 0 ? s_laneName[onePad] : "all pads");
-        lv_obj_t* p = pop_panel(44, 192, "Swing", buf);
+        std::snprintf(buf, sizeof(buf), "%s  -  %s", SW_RES_L[ri], onePad >= 0 ? s_laneName[onePad] : "all pads");
+        lv_obj_t* p = pop_panel(4, 192, "Swing", buf);
         const int sw = swing_sampler(sq->getSwing());
         std::snprintf(buf, sizeof(buf), "%d%%", sw);
         pop_value_row(p, "AMOUNT", buf, ID_SW_M, ID_SW_P, ID_SW_VAL);
@@ -1387,7 +1595,7 @@ void build_popup()
             pop_btn(p, 84 + i * 31, 72, 28, 24, buf, SW_ENGINE[i] == sq->getSwing(), C_AMBER, false, UD(ID_SW_PRESET, i));
         }
         pop_row_label(p, 101, 24, "SWING ON");
-        for (int i = 0; i < 3; ++i) pop_btn(p, 84 + i * 65, 101, 62, 24, RES_L[i], i == ri, C_LIME, false, UD(ID_SW_RES, i));
+        for (int i = 0; i < 3; ++i) pop_btn(p, 84 + i * 65, 101, 62, 24, SW_RES_L[i], i == ri, C_LIME, false, UD(ID_SW_RES, i));
         pop_row_label(p, 130, 24, "APPLY TO");
         pop_btn(p, 84, 130, 94, 24, "ALL PADS", onePad < 0, C_LIME, false, UD(ID_SW_PAD, 0));
         pop_btn(p, 181, 130, 94, 24, "THIS PAD", onePad >= 0, C_LIME, false, UD(ID_SW_PAD, 1));
@@ -1482,17 +1690,10 @@ void on_btn(lv_event_t* e)
     const int id = ud / 100, idx = ud % 100;
     using Q = crosspad::Quantization;
     switch (id) {
-        case ID_PLAY:
-            if (crosspad::transportState() == crosspad::TransportState::Stopped) crosspad::transportPlay();
-            else crosspad::transportStop();
-            S.follow = true;
-            break;
         case ID_MODE: S.edit = !S.edit; break;
-        case ID_REC: crosspad::transportRecord(); break;
-        case ID_DUB: crosspad::transportOverdub(); break;
-        case ID_BPM: S.popup = POP_TEMPO; S.repOpen = false; break;
+        case ID_TEMPO: S.popup = POP_TEMPO; S.repOpen = false; break;
         case ID_GRIDRES:
-            reselect([] { S.res = (S.res + 1) % 3; });
+            reselect([] { S.res = (S.res + 1) % kRes; });
             break;
         case ID_SWING: S.popup = POP_SWING; S.repOpen = false; break;
         case ID_POS:
@@ -1559,11 +1760,7 @@ void on_btn(lv_event_t* e)
             break;
         }
         case ID_COUNTIN: crosspad::transportSetCountInBars((uint8_t)idx); break;
-        case ID_RECQ: {
-            static const Q qv[4] = {Q::Off, Q::Eighth, Q::Sixteenth, Q::ThirtySecond};
-            sq->setQuantization(qv[idx]);
-            break;
-        }
+        case ID_RECQ: sq->setQuantization(RECQ_V[idx]); break;
         case ID_QSTR: {
             static const uint8_t sv[3] = {50, 75, 100};
             if (sq->getQuantization() != Q::Off) sq->setQuantizeStrength(sv[idx]);
@@ -1580,12 +1777,23 @@ void on_btn(lv_event_t* e)
     request_rebuild();
 }
 
-/// PLAY held: stop, and back to bar one.
-void play_long(lv_event_t*)
+/* In a view the pattern's file and the CrossPad's settings can land after a
+ * window was built from the old ones, and a window is built only on a key:
+ * what it shows, so a change is seen. */
+uint32_t s_popStamp = 0;
+uint32_t popup_stamp()
 {
-    crosspad::transportStop();
-    crosspad::transportStop();
-    request_rebuild();
+    auto* sq = seq();
+    if (!sq || S.popup == POP_NONE) return 0;
+    uint32_t h = 2166136261u;
+    const uint32_t shown[] = {(uint32_t)S.popup, (uint32_t)loop_bars(), (uint32_t)in_track(), (uint32_t)sq->getSwing(),
+        (uint32_t)sq->getSwingPerBeat(), (uint32_t)sq->getSwingPads(), (uint32_t)sq->getQuantization(),
+        (uint32_t)sq->getQuantizeStrength(), (uint32_t)crosspad::transportCountInBars(), (uint32_t)crosspad::transportClick(),
+        (uint32_t)crosspad::transportClickSound(), (uint32_t)(crosspad::transportClickLevel() * 100),
+        (uint32_t)(sq->getBpm() * 10), (uint32_t)tempo_from_host()};
+    for (uint32_t v : shown) h = (h ^ v) * 16777619u;
+    for (const char* c = s_laneName[S.lane]; *c; ++c) h = (h ^ (uint8_t)*c) * 16777619u;
+    return h;
 }
 
 void refresh_names()
@@ -1614,45 +1822,160 @@ void invalidate_head(int32_t x)
     if (x < 0 || !s_editor) return;
     lv_area_t a;
     lv_obj_get_coords(s_editor, &a);
-    lv_area_t col = {a.x1 + x, a.y1, a.x1 + x + 1, a.y2};
+    lv_area_t col = {a.x1 + cp_s(x), a.y1, a.x1 + cp_s(x + 1) + 1, a.y2};
     lv_obj_invalidate_area(s_editor, &col);
 }
 
 }  // namespace
+
+// ── where the editor is ────────────────────────────────────────────────────
+
+EditorPlace::EditorPlace(crosspad_gui::Place& p)
+{
+    /* Following the playhead, the bar on show moves by itself: not said. */
+    bar = S.follow && playhead() >= 0 ? -1 : S.bar;
+    lane = S.lane;
+    rel = (int)(((S.selT % TBAR) + TBAR) % TBAR);
+    res = S.res;
+    scope = S.scope;
+    view = S.view;
+    popup = S.popup;
+    rep = S.rep;
+    follow = S.follow;
+    edit = S.edit;
+    rackPage = S.rackPage != 0;
+    repOpen = S.repOpen;
+    tapped = S.ntaps > 0;
+    clip = s_clipValid;
+    clipBar = s_clipValid ? s_clipBar : 0;
+    p.num(bar, -1, 7);
+    p.num(lane, 0, NL - 1);
+    p.num(rel, 0, TBAR - 1);
+    p.flag(follow);
+    p.num(res, 0, kRes - 1);
+    p.flag(edit);
+    p.num(scope, 0, 2);
+    p.num(view, 0, VIEW_COUNT - 1);
+    p.flag(rackPage);
+    p.num(popup, POP_NONE, POP_SWING);
+    p.flag(repOpen);
+    p.num(rep, 0, 7);
+    p.flag(tapped);
+    p.flag(clip);
+    p.num(clipBar, 0, 7);
+    /* Mute and solo come by no other way: not in the sequence's file. */
+    muted = 0;
+    solo = -1;
+    if (auto* sq = seq()) {
+        for (int i = 0; i < NL; ++i) if (sq->isPadMuted((uint8_t)i)) muted |= 1 << i;
+        if (sq->getSoloPad() < NL) solo = sq->getSoloPad();
+    }
+    p.num(muted, 0, 0xFFFF);
+    p.num(solo, -1, NL - 1);
+}
+
+void EditorPlace::show(crosspad_gui::Place& p) const
+{
+    auto* sq = seq();
+    if (!s_root || !sq) return;
+    snapshot();
+    for (int i = 0; i < NL; ++i) {
+        const bool m = (muted >> i) & 1;
+        if (m != sq->isPadMuted((uint8_t)i)) { sq->setPadMuted((uint8_t)i, m); request_rebuild(); }
+    }
+    const uint8_t s = solo < 0 ? crosspad::SequencerLimits::NO_SOLO : (uint8_t)solo;
+    if (s != sq->getSoloPad()) { sq->setSoloPad(s); request_rebuild(); }
+    int b = bar >= 0 ? bar : S.bar;
+    if (b >= loop_bars()) { b = S.bar < loop_bars() ? S.bar : 0; p.later(); }   // the scene is on its way
+    const int32_t t = b * TBAR + rel;
+    const bool moved = b != S.bar || lane != S.lane || t != S.selT || follow != S.follow || res != S.res ||
+                       edit != S.edit || scope != S.scope || view != S.view || rackPage != (S.rackPage != 0) ||
+                       repOpen != S.repOpen || rep != S.rep || tapped != (S.ntaps > 0) || popup != S.popup;
+    S.bar = b;
+    S.lane = lane;
+    S.selT = t;
+    S.follow = follow;
+    S.res = res;
+    S.edit = edit;
+    S.scope = scope;
+    S.view = view;
+    S.rackPage = rackPage;
+    S.repOpen = repOpen;
+    if (rep != S.rep) {
+        S.rep = rep;
+        sq->setNoteRepeat((crosspad::NoteRepeat)rep);
+    }
+    if (!tapped) S.ntaps = 0;
+    else if (!S.ntaps) { S.ntaps = 1; S.taps[0] = lv_tick_get(); }
+    /* At once: a window opened after this one takes the encoder over it. */
+    if (popup != S.popup) {
+        S.popup = popup;
+        build_popup();
+    }
+    /* The bar BAR holds, taken again from the notes as they are. */
+    if (clip != s_clipValid || (clip && clipBar != s_clipBar)) {
+        s_clipValid = clip;
+        s_clipBar = clipBar;
+        s_clipCount = 0;
+        for (uint16_t i = 0; clip && i < s_noteCount; ++i) {
+            const Note& n = s_notes[i];
+            if (in_bar(n.t, clipBar)) s_clip[s_clipCount++] = {n.t - clipBar * TBAR, n.len, n.pad, n.vel};
+        }
+        request_rebuild();
+    }
+    if (moved) request_rebuild();
+}
 
 // ── the screen ─────────────────────────────────────────────────────────────
 
 void editor_create(lv_obj_t* root)
 {
     s_root = root;
+    lv_obj_update_layout(root);
+    s_W = LV_MAX(320, cp_unscale(lv_obj_get_width(root)));
+    s_H = LV_MAX(SCREEN_H, cp_unscale(lv_obj_get_height(root)));
+    GW = s_W - 46;
+    PB_W = s_W - 48;
+    RH = ed_h() / 16.0f;
+    RH2 = ed_h() / 8.0f;
+    PV_W = s_W - 8;
+    PV_RH = 34.0f * ed_h() / (SCREEN_H - ED_Y);
+    s_hitStamp = crosspad::getPadManager().lastPlayerPress();
     S.popup = POP_NONE;
     S.dirty = true;
     s_builtPage = -1;
     s_builtPopup = POP_NONE;
     s_headX = -1;
     s_cur16 = -1;
+    s_ovX = -1;
+    s_pvCur = -1;
     s_noteHash = 0;
     snapshot();
     clamp_bar();
     refresh_names();
 
-    s_top = box(root, 0, 0, 320, 40, C_GREEN, LV_OPA_COVER, 0);
+    s_top = box(root, 0, 0, s_W, 40, C_GREEN, LV_OPA_COVER, 0);
 
     /* Not a child of the row: that one is cleaned on every rebuild. */
-    s_posbar = box(root, 0, 29, 320, 11, C_BG, LV_OPA_TRANSP, 0);
+    s_posbar = box(root, 0, 29, s_W, 11, C_BG, LV_OPA_TRANSP, 0);
     lv_obj_add_flag(s_posbar, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_posbar, posbar_draw, LV_EVENT_DRAW_MAIN, nullptr);
     lv_obj_add_event_cb(s_posbar, posbar_click, LV_EVENT_CLICKED, nullptr);
 
-    s_header = box(root, 0, 40, 320, 16, C_BG, LV_OPA_COVER, 0);
+    s_header = box(root, 0, 40, s_W, ED_Y - 40, C_BG, LV_OPA_COVER, 0);
     lv_obj_add_flag(s_header, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_header, header_draw, LV_EVENT_DRAW_MAIN, nullptr);
     lv_obj_add_event_cb(s_header, header_click, LV_EVENT_CLICKED, nullptr);
+    s_switch = box(s_header, 0, 0, 43, ED_Y - 40, C_BG, LV_OPA_TRANSP, 3);
+    lv_obj_add_flag(s_switch, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_switch, switch_click, LV_EVENT_CLICKED, nullptr);
+    crosspad_gui::nav_focus_ring(s_switch);
+    if (lv_group_t* g = main_group()) lv_group_add_obj(g, s_switch);
 
     s_editor = editable_box(root);
     lv_obj_remove_style_all(s_editor);
-    lv_obj_set_pos(s_editor, 0, 56);
-    lv_obj_set_size(s_editor, 320, 184);
+    lv_obj_set_pos(s_editor, 0, CP_S(ED_Y));
+    lv_obj_set_size(s_editor, CP_S(s_W), CP_S(ed_h()));
     lv_obj_set_style_bg_color(s_editor, C_BG, 0);
     lv_obj_set_style_bg_opa(s_editor, LV_OPA_COVER, 0);
     lv_obj_remove_flag(s_editor, LV_OBJ_FLAG_SCROLLABLE);
@@ -1662,12 +1985,10 @@ void editor_create(lv_obj_t* root)
     lv_obj_add_event_cb(s_editor, editor_key, LV_EVENT_KEY, nullptr);
     if (lv_group_t* g = main_group()) lv_group_add_obj(g, s_editor);
 
-    s_pop = box(root, 0, 0, 320, 240, C_BG, LV_OPA_TRANSP, 0);
+    s_pop = box(root, 0, 0, s_W, s_H, C_BG, LV_OPA_TRANSP, 0);
     lv_obj_add_flag(s_pop, LV_OBJ_FLAG_HIDDEN);
 
     build_topbar();
-    /* PLAY's hold goes back to bar one, as the transport bar's does. */
-    if (s_tileCount) on_hold(s_tiles[0].btn, play_long);
     paint_topbar();
     if (auto* sq = seq()) sq->setNoteRepeat((crosspad::NoteRepeat)S.rep);
 }
@@ -1691,8 +2012,11 @@ void editor_tick()
     const int loop = loop_bars();
     if (S.bar >= loop) { set_bar(0); full = true; }
 
-    /* Following: the bar on show is the one playing, with a blink at the turn. */
+    /* Following: the bar on show is the one playing, with a blink at the turn.
+     * Every start follows again, as a stop and a PLAY on the shared bar ask. */
     const float ph = playhead();
+    if (ph >= 0 && !s_wasPlaying) S.follow = true;
+    s_wasPlaying = ph >= 0;
     if (ph >= 0 && S.follow) {
         const int pb = (int)(ph / TBAR);
         if (pb != S.bar && pb < loop) {
@@ -1703,11 +2027,24 @@ void editor_tick()
     }
     if (S.flashUntil && lv_tick_get() >= S.flashUntil) { S.flashUntil = 0; full = true; }
 
+    /* A pad hit -- a hand's, not the pattern's or an app's own -- under any
+     * pad logic: its lane is the one selected, and its note is focused. */
+    const uint32_t stamp = crosspad::getPadManager().lastPlayerPress();
+    if (stamp != s_hitStamp) {
+        s_hitStamp = stamp;
+        focus_pad_note((int)(stamp & 0xF), ph);
+        full = true;
+    }
+
+    if (crosspad_gui::app_feed::following()) {
+        const uint32_t stamp = popup_stamp();
+        if (stamp != s_popStamp) { s_popStamp = stamp; S.dirty = true; }
+    }
+
     if (S.dirty) {
         S.dirty = false;
         if (s_builtPage != page()) {
             build_topbar();
-            if (s_tileCount) on_hold(s_tiles[0].btn, play_long);
         }
         if (S.popup != POP_NONE || s_builtPopup != POP_NONE) build_popup();
         full = true;
@@ -1721,6 +2058,8 @@ void editor_tick()
         lv_obj_invalidate(s_editor);
         s_headX = head_x();
         s_cur16 = c16;
+        s_ovX = ov_head_x();
+        s_pvCur = pv_cur();
         return;
     }
     if (c16 != s_cur16) {
@@ -1735,13 +2074,31 @@ void editor_tick()
             s_headX = x;
             invalidate_head(s_headX);
         }
+    } else if (S.view == VIEW_PAD) {
+        lv_area_t a;
+        lv_obj_get_coords(s_editor, &a);
+        const int pc = pv_cur();
+        if (pc != s_pvCur) {
+            s_pvCur = pc;
+            lv_area_t steps = {a.x1, a.y1, a.x2, a.y1 + cp_s(ov_y()) - 1};
+            lv_obj_invalidate_area(s_editor, &steps);
+        }
+        const int32_t x = ov_head_x();
+        if (x != s_ovX) {
+            for (int32_t hx : {s_ovX, x}) {
+                if (hx < 0) continue;
+                lv_area_t col = {a.x1 + cp_s(hx), a.y1 + cp_s(ov_y()), a.x1 + cp_s(hx + 1), a.y1 + cp_s(ov_y() + ov_h())};
+                lv_obj_invalidate_area(s_editor, &col);
+            }
+            s_ovX = x;
+        }
     }
 }
 
 void editor_destroy()
 {
     pop_group_close();
-    s_root = s_top = s_posbar = s_header = s_editor = s_pop = nullptr;
+    s_root = s_top = s_posbar = s_header = s_switch = s_editor = s_pop = nullptr;
     s_tileCount = 0;
     for (auto& t : s_tiles) t = Tile{};
     s_builtPage = -1;

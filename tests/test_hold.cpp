@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Host test of the Sequencer's green row (seq_editor.cpp) on LVGL: a 320 x 240
-// buffer for a display, a scripted finger and a scripted encoder, over
-// crosspad-core's own pattern sequencer and transport. A key that does one
-// thing on a tap and another on a hold must do only the hold's on a hold:
-// PLAY held stops and goes back to bar one, POS held opens the scene window.
+// Host test of the Sequencer's green row (seq_editor.cpp) on LVGL, with the
+// harness of test_grid_cycle.cpp plus a scripted encoder. A key that does one
+// thing on a tap and another on a hold must do only the hold's on a hold: POS
+// tapped steps the bar on show, POS held opens the scene window. A key with no
+// hold counts a slow press as a tap.
 // Built by CMakeLists.txt. Exit 0 = passed.
+#include "crosspad-gui/twin/place.h"
 #include "seq_internal.h"
 
+#include "crosspad-gui/components/transport_bar.h"
+#include "crosspad-gui/platform/IGuiPlatform.h"
 #include "crosspad/sequencer/MetronomeNode.hpp"
+#include "crosspad/pad/PadManager.hpp"
 #include "crosspad/platform/PlatformServices.hpp"
 #include "crosspad/sequencer/PatternSequencer.hpp"
 #include "crosspad/transport/SequencerTransport.hpp"
@@ -35,24 +39,18 @@ void check(bool ok, const std::string& what)
 crosspad::MetronomeNode g_clock;
 crosspad::PatternSequencer g_engine;
 crosspad::SequencerController g_ctrl;
+crosspad::PadManager g_pads;
 lv_group_t* g_group = nullptr;
 lv_indev_t* g_encoder = nullptr;
 int g_sceneWindowOpens = 0;
 
 uint32_t g_ms = 0;
 uint32_t tick_cb() { return g_ms; }
-uint16_t g_fb[kW * kH];
 bool g_down = false;
 lv_point_t g_at = {0, 0};
 bool g_encDown = false;
 
-void flush_cb(lv_display_t* d, const lv_area_t* a, uint8_t* px)
-{
-    const uint16_t* s = (const uint16_t*)px;
-    for (int y = a->y1; y <= a->y2; y++)
-        for (int x = a->x1; x <= a->x2; x++) g_fb[y * kW + x] = *s++;
-    lv_display_flush_ready(d);
-}
+void flush_cb(lv_display_t* d, const lv_area_t*, uint8_t*) { lv_display_flush_ready(d); }
 void touch_cb(lv_indev_t*, lv_indev_data_t* data)
 {
     data->point = g_at;
@@ -110,23 +108,6 @@ lv_point_t key_of(lv_obj_t* label)
     return {(a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2};
 }
 
-using TS = crosspad::TransportState;
-const char* name(TS s)
-{
-    switch (s) {
-        case TS::Stopped: return "Stopped";
-        case TS::Playing: return "Playing";
-        case TS::Recording: return "Recording";
-        case TS::Overdubbing: return "Overdubbing";
-        default: return "Waiting";
-    }
-}
-void check_state(TS want, const std::string& what)
-{
-    const TS got = crosspad::transportState();
-    check(got == want, what + ": " + name(got) + (got == want ? "" : std::string(", wanted ") + name(want)));
-}
-
 }  // namespace
 
 /* ── the app's half (SequencerApp.cpp), as little of it as the screen asks ── */
@@ -145,6 +126,14 @@ lv_group_t* main_group() { return g_group; }
 lv_indev_t* encoder() { return g_encoder; }
 }  // namespace seqapp
 
+/* ── crosspad-gui's nav_group asks these two; no shared bar and no platform here ── */
+namespace crosspad_gui {
+bool transportbar_owns(const lv_obj_t*) { return false; }
+namespace app_feed { bool following() { return false; } }
+int32_t Place::number(int32_t v, int32_t, int32_t) { return v; }
+IGuiPlatform* guiPlatformOrNull() { return nullptr; }
+}  // namespace crosspad_gui
+
 int main()
 {
     lv_init();
@@ -162,7 +151,7 @@ int main()
     lv_indev_set_read_cb(g_encoder, encoder_cb);
     lv_indev_set_group(g_encoder, g_group);
 
-    /* Two bars, so POS has a bar to step to and the loop outlasts a hold. */
+    /* Two bars, so POS has a bar to step to. */
     g_clock.onPrepare(kBlock, kRate);
     g_clock.setBpm(120.0f);
     g_engine.attach(&g_clock);
@@ -171,43 +160,13 @@ int main()
     g_ctrl.init(g_engine);
     g_ctrl.setSceneBars(g_ctrl.getActiveScene(), 2);
     crosspad::getPlatformServices().sequencer = &g_ctrl;
+    crosspad::getPlatformServices().padManager = &g_pads;
     crosspad::transportClaim(crosspad::sequencerTransport());
 
     lv_obj_t* root = lv_screen_active();
     seqapp::editor_create(root);
     run(200);
 
-    /* PLAY is the row's first key, found by where the board's finger lands. */
-    const int px = 14, py = 16;
-
-    check_state(TS::Stopped, "at the start");
-    finger(px, py, kTapMs);
-    check_state(TS::Playing, "PLAY tapped from a stop");
-    run(700);
-    check(g_ctrl.getProgress() > 0.05f, "the pattern moved off bar one while it played");
-    finger(px, py, kTapMs);
-    check_state(TS::Stopped, "PLAY tapped while playing");
-    check(g_ctrl.getProgress() > 0.05f, "a tap stops in place");
-
-    finger(px, py, kTapMs);
-    run(700);
-    check_state(TS::Playing, "PLAY tapped again");
-    finger(px, py, kHoldMs);
-    check_state(TS::Stopped, "PLAY held while playing");
-    check(g_ctrl.getProgress() == 0.0f, "PLAY held while playing leaves the pattern at bar one");
-    run(500);
-    check_state(TS::Stopped, "and half a second later");
-
-    finger(px, py, kTapMs);
-    run(700);
-    finger(px, py, kTapMs);
-    check(g_ctrl.getProgress() > 0.05f, "stopped in place again");
-    finger(px, py, kHoldMs);
-    check_state(TS::Stopped, "PLAY held from a stop");
-    check(g_ctrl.getProgress() == 0.0f, "PLAY held from a stop goes back to bar one");
-
-    /* POS: a tap steps the bar on show, a hold opens the scene window and
-     * leaves the bar alone. */
     lv_obj_t* pos = find_text(root, "POS");
     check(pos != nullptr, "the POS key is on the row");
     if (pos) {
@@ -219,21 +178,28 @@ int main()
         finger(p.x, p.y, kHoldMs);
         check(g_sceneWindowOpens == 1, "POS held opens the scene window once");
         check(find_text(root, "2.1") != nullptr, "POS held leaves the bar on show alone");
+
+        /* The encoder: a click on the focused key is a tap, a held click is a hold. */
+        lv_obj_t* key = lv_obj_get_parent(pos);
+        check(lv_obj_get_group(key) == g_group, "POS is in the encoder's group");
+        lv_group_set_editing(g_group, false);
+        lv_group_focus_obj(key);
+        encoder_press(kTapMs);
+        check(find_text(root, "1.1") != nullptr, "encoder click on POS steps to bar 1");
+        encoder_press(kHoldMs);
+        check(g_sceneWindowOpens == 2, "encoder held on POS opens the scene window");
+        check(find_text(root, "1.1") != nullptr, "and leaves the bar on show alone");
     }
 
-    /* The encoder: a click on the focused key is a tap, a held click is a hold. */
-    lv_point_t playAt = {px, py};
-    lv_obj_t* playKey = lv_indev_search_obj(root, &playAt);
-    check(playKey && lv_obj_get_group(playKey) == g_group, "PLAY is in the encoder's group");
-    if (playKey && lv_obj_get_group(playKey) == g_group) {
-        lv_group_set_editing(g_group, false);
-        lv_group_focus_obj(playKey);
-        encoder_press(kTapMs);
-        check_state(TS::Playing, "encoder click on PLAY from a stop");
-        run(700);
-        encoder_press(kHoldMs);
-        check_state(TS::Stopped, "encoder held on PLAY while playing");
-        check(g_ctrl.getProgress() == 0.0f, "encoder held on PLAY leaves the pattern at bar one");
+    /* A key with no hold: slow or not, one press is one tap. */
+    lv_obj_t* mode = find_text(root, "MODE");
+    check(mode != nullptr, "the MODE key is on the row");
+    if (mode) {
+        const lv_point_t p = key_of(mode);
+        finger(p.x, p.y, kTapMs);
+        check(find_text(root, "EDIT") != nullptr, "MODE tapped goes to EDIT, once");
+        finger(p.x, p.y, kHoldMs);
+        check(find_text(root, "SEQ") != nullptr, "MODE pressed slowly goes back to SEQ, once");
     }
 
     seqapp::editor_destroy();
