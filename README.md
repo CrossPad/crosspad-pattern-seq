@@ -48,6 +48,9 @@ GPL-3.0-or-later — see [LICENSE](LICENSE).
 
 ## Changelog
 
+- **0.18.4**: fix: a power button click closes the window that is open, not the app
+- **0.18.3**: fix: STEP at any GRID value, notes on every step can be edited
+- **0.18.2**: fix: POS held opens the scene window without stepping the bar
 - **0.18.1**: GRID reaches 1/16T and 1/32 again
 - **0.18.0**: `CrossPad --follow` on the computer shows this app where the CrossPad has it, also when it is opened late
 - **0.17.0**: sharp at any window size on the PC simulator (`--hires`)

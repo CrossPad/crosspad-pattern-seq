@@ -53,6 +53,9 @@ void editor_tick();
 void editor_destroy();
 /// Something the editor shows changed outside it (a scene step, a kit).
 void editor_refresh();
+/// One step back in the editor, as the key that closes it: the Tempo or Swing
+/// window, REP's rates, then EDIT to SEQ. False with none of them open.
+bool editor_back();
 
 /// EditorPlace::popup with the Tempo window open.
 constexpr int POP_TEMPO_PLACE = 1;

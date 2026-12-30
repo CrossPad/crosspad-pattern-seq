@@ -1,7 +1,7 @@
 {
   "name": "Sequencer",
   "id": "sequencer",
-  "version": "0.18.1",
+  "version": "0.18.4",
   "description": "Record, loop and erase scenes on the pads",
   "category": "music",
   "icon": "sequencer.png",
@@ -15,6 +15,9 @@
     "crosspad-gui": ">=2.26.0,<3.0.0"
   },
   "changelog": [
+    "0.18.4: a click of the power button closes what is open, one thing a click: the scene window (TRACK on a song's track), SRC, BOUNCE, the Tempo and Swing windows, REP's rates, then EDIT back to SEQ, each as its own key closes it; only with nothing open does it leave the app. It used to leave the app from any of them. On a running bounce the click is its Cancel: the pattern stays as it was, and the window says how the bounce ended.",
+    "0.18.3: STEP: a note on any of the sixteen steps can be edited at every GRID value. At 1/8, 1/8T and 1/16T a note between GRID's own lines had no selection frame and NUDGE and VEL showed - and did nothing, because the selection was counted in GRID's value while STEP's keys are sixteenths. In STEP the selection, NUDGE (up to 11 ticks either way) and QNT now count in sixteenths, so at 1/32 a note nudged past 5 ticks stays the selected one too. The selected note stays selected when GRID or the view changes.",
+    "0.18.2: POS held opens the scene window and leaves the bar on show alone: the release of the hold was taken as a tap too, so the bar stepped as well. By finger and by the encoder. A slow press of any other key still counts.",
     "0.18.1: GRID goes through all five resolutions again -- 1/16, 1/16T, 1/32, 1/8, 1/8T. Since 0.16.0 the key stopped after three of them, so 1/16T and 1/32 could not be chosen. A host test taps the key on LVGL (tests/).",
     "0.18.0: says where in it the CrossPad is (crosspad-gui twin/place.h), so a computer that follows the CrossPad (CrossPad --follow) and comes late, or missed something, goes to the same page, tool and selection. Nothing changes on the CrossPad; needs crosspad-gui 2.26 and crosspad-core 2.65.",
     "0.17.0: its lengths go through crosspad-gui's UI scale (CP_S / cp_unscale), so the PC simulator draws it at its window's own resolution (--hires); it fills an area larger than 320x200; at 320x240 only the focus's ring is new, light and dark, the same as elsewhere. The editors no longer make draw tasks for what lies outside the stripe being drawn. Requires gui 2.25.",
