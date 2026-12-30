@@ -1196,6 +1196,19 @@ void scene_window_build()
     lv_group_focus_obj(in_track() ? s_eraseBtn : s_sceneKeys[1]);
 }
 
+// ── the power button's click ───────────────────────────────────────────────
+
+/// One step back: what the topmost window's own close key does -- a running
+/// bounce is cancelled and its window stays to say so -- then the editor's
+/// levels. False closes the app; the pattern and a take in it run on.
+bool back_handler(lv_obj_t*)
+{
+    if (s_bounceBox) { bounce_close_cb(nullptr); return true; }
+    if (s_srcBox) { src_close(); return true; }
+    if (s_sceneWin) { scene_window_close(); return true; }
+    return editor_back();
+}
+
 // ── where the app is, for a computer that shows this CrossPad ──────────────
 
 /// Arrange's block this screen is, or none. False when the song is not here yet.
@@ -1518,6 +1531,7 @@ lv_obj_t* Sequencer_create(lv_obj_t* parent, App* app)
     s_timer = lv_timer_create(tick_cb, kTickMs, nullptr);
 
     if (app) {
+        app->setOnBack(back_handler);
         app->setOnShow([](lv_obj_t*) {
             /* PLAY, REC and DUB mean this pattern while this screen is up.
              * Opened from an Arrange track it is one block of it, looped on

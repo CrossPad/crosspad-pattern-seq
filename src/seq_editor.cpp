@@ -1681,6 +1681,15 @@ void clip_bar()
     snapshot();
 }
 
+/// Done in the Tempo and Swing windows; the next tick takes the window down.
+void popup_close()
+{
+    /* A tempo turned on the encoder is the song's once let go of. */
+    if (S.popup == POP_TEMPO) crosspad::transportCommitTempo();
+    S.popup = POP_NONE;
+    S.ntaps = 0;
+}
+
 void on_btn(lv_event_t* e)
 {
     if (!is_tap(e)) return;
@@ -1734,12 +1743,7 @@ void on_btn(lv_event_t* e)
             sq->setNoteRepeat((crosspad::NoteRepeat)S.rep);
             break;
         case ID_REPCLOSE: S.repOpen = false; break;
-        case ID_POP_CLOSE:
-            /* A tempo turned on the encoder is the song's once let go of. */
-            if (S.popup == POP_TEMPO) crosspad::transportCommitTempo();
-            S.popup = POP_NONE;
-            S.ntaps = 0;
-            break;
+        case ID_POP_CLOSE: popup_close(); break;
         case ID_BPM_M: step_tempo(-1); break;
         case ID_BPM_P: step_tempo(+1); break;
         case ID_TAP: tap_tempo(); break;
@@ -1991,6 +1995,16 @@ void editor_create(lv_obj_t* root)
     build_topbar();
     paint_topbar();
     if (auto* sq = seq()) sq->setNoteRepeat((crosspad::NoteRepeat)S.rep);
+}
+
+bool editor_back()
+{
+    if (S.popup != POP_NONE) popup_close();
+    else if (S.repOpen) S.repOpen = false;
+    else if (S.edit) S.edit = false;
+    else return false;
+    request_rebuild();
+    return true;
 }
 
 void editor_refresh()

@@ -6,6 +6,8 @@
 # seq_hold_test: what a tap and a hold of the green row's keys do.
 # seq_step_grid_test: STEP's sixteen keys at each GRID value -- a note on any
 # step is selected, framed, nudged and changed in velocity.
+# seq_back_test: the whole app (SequencerApp.cpp too) on crosspad-gui itself:
+# the power button's click closes what is open, one thing a click.
 # By default LVGL, crosspad-core and crosspad-gui are the ones of the platform
 # checkout this repo is a component of (components/crosspad-sequencer); else
 # pass -DLVGL_DIR=<path> -DCROSSPAD_CORE_DIR=<path> -DCROSSPAD_GUI_DIR=<path>.
@@ -69,6 +71,14 @@ target_include_directories(seq_test_core PUBLIC ${CROSSPAD_CORE_DIR}/include ${A
 target_compile_definitions(seq_test_core PUBLIC USE_LVGL=1)
 target_compile_options(seq_test_core PRIVATE -O1 -w)
 
+# crosspad-gui whole, for the test of the whole app; the fonts are LVGL's here.
+file(GLOB_RECURSE _gui_srcs "${CROSSPAD_GUI_DIR}/src/*.cpp" "${CROSSPAD_GUI_DIR}/src/*.c")
+list(FILTER _gui_srcs EXCLUDE REGEX "/src/fonts/")
+add_library(seq_test_gui STATIC ${_gui_srcs})
+target_include_directories(seq_test_gui PUBLIC ${CROSSPAD_GUI_DIR}/include)
+target_link_libraries(seq_test_gui PUBLIC seq_test_core seq_test_lvgl)
+target_compile_options(seq_test_gui PRIVATE -O1 -w)
+
 # One program a test, each with the screen itself and what it uses of crosspad-gui.
 function(seq_screen_test name source)
     add_executable(${name}
@@ -91,3 +101,14 @@ endfunction()
 seq_screen_test(seq_grid_cycle_test test_grid_cycle.cpp)
 seq_screen_test(seq_hold_test test_hold.cpp)
 seq_screen_test(seq_step_grid_test test_step_grid.cpp)
+
+add_executable(seq_back_test
+    test_back.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/SequencerApp.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/seq_editor.cpp)
+target_include_directories(seq_back_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_compile_options(seq_back_test PRIVATE -Wall -Wextra -O1)
+target_link_libraries(seq_back_test PRIVATE seq_test_gui)
+add_test(NAME seq_back_test COMMAND seq_back_test)
